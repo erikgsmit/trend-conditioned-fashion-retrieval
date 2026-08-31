@@ -1,0 +1,40 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.eggs/
+.venv/
+venv/
+env/
+.ipynb_checkpoints/
+
+# Data & model artifacts — do not commit these
+data/raw/*
+!data/raw/.gitkeep
+data/processed/*
+!data/processed/.gitkeep
+*.csv
+*.parquet
+*.npy
+*.npz
+*.h5
+*.pt
+*.pth
+*.ckpt
+checkpoints/
+wandb/
+mlruns/
+
+# Env / secrets
+.env
+*.key
+credentials.json
+
+# OS / editor
+.DS_Store
+.idea/
+.vscode/
+*.swp
+
+# Jupyter
+*.ipynb_checkpoints

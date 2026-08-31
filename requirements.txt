@@ -1,0 +1,14 @@
+# Core
+numpy
+pandas
+scipy
+scikit-learn
+matplotlib
+
+# Notebooks
+jupyter
+ipykernel
+
+# Utilities
+python-dotenv
+tqdm
