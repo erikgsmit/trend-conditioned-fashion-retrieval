@@ -1,19 +1,15 @@
 # Trend-Conditioned Fashion Recommendation
-
-KTH DD2430 (Project Course in Data Science), Autumn 2026 Project 4 (H&M).
+KTH DD2430 (Project Course in Data Science), Autumn 2026, Project 4 (H&M).
 
 ## Team
-
 | Name | KTH email | GitHub |
 |---|---|---|
-| | | |
-| | | |
-| | | |
-| | | |
-
+| Erik Smit | esmit@kth.se | [erikgsmit](https://github.com/erikgsmit) |
+| Amanda Zakir | amandaz@kth.se | [amanda-zakir](https://github.com/amanda-zakir) |
+| Yabing Cai | yabing@kth.se | [caiyab](https://github.com/caiyab) |
+| Joachim Olsson | joaco@kth.se | [tipptapp](https://github.com/tipptapp) |
 
 ## Project
-
 Modern recommenders capture general user preferences but struggle to
 adapt to a specific intent or fashion trend. Inspired by Pinterest's
 Conditional Retrieval (CR) framework, which conditions retrieval on
@@ -28,30 +24,36 @@ Reference: Fan et al., *Synergizing Implicit and Explicit User
 Interests: A Multi-Embedding Retrieval Framework at Pinterest* (KDD
 2025). https://arxiv.org/abs/2506.23060
 
+## Data
+- **H&M Personalized Fashion Recommendations** (Kaggle) - purchase
+  history and product catalog. [Link](https://www.kaggle.com/competitions/h-and-m-personalized-fashion-recommendations/data) <!-- confirm this is the right dataset/link -->
+- Fashion trend annotations - constructed as part of this project (see `data/`).
+
+Raw and processed data are gitignored (see below); see `data/README.md`
+(or add one) for instructions on downloading/regenerating them locally.
 
 ## Repository structure
-
 ```
 src/                Source code (models, data loading, training, eval)
 notebooks/          Exploratory / analysis notebooks
 data/raw/           Raw, unmodified data (gitignored)
 data/processed/     Processed/derived data (gitignored)
 configs/            Config files (yaml/json) for experiments
-reports/            Final report drafts
-reports/progress/   Weekly progress reports (see template)
 ```
 
 ## Setup
-
 ```bash
 python -m venv .venv
 source .venv/bin/activate
 pip install -r requirements.txt
 ```
 
-## Workflow
+## Communication
+We coordinate on Slack, workspace `H&M Project (DD2430, Group 15)`, channel `#development`.
+Ask a teammate for an invite if you're not in it yet.
 
-- Work on feature branches (`git checkout -b yourname/short-description`),
+## Workflow
+- Work on feature branches (`git checkout -b <type>/<short-description>`),
   open a pull request into `main`, and get at least one teammate's review
   before merging.
 - Keep `main` in a working state at all times.
@@ -59,6 +61,4 @@ pip install -r requirements.txt
   in the repo, see `.gitignore`. Document where to get it / how to
   regenerate it instead of committing it.
 
-
 ## License
-
