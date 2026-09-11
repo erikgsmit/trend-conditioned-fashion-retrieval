@@ -8,49 +8,39 @@ TRENDS_INPUT_PATH = "data/raw/trends_master.csv"
 ARTICLES_INPUT_PATH = "data/raw/articles.csv"
 
 TREND_EMBEDDINGS_PATH = "data/processed/trend_embeddings.npy"
-ARTICLE_EMBEDDINGS_PATH = "data/processed/catalog_embeddings.npy"
-ARTICLE_MAPPINGS_PATH = "data/processed/catalog_id_map.csv"
+ARTICLE_EMBEDDINGS_PATH = "data/processed/article_embeddings.npy"
 
 os.makedirs("data/processed", exist_ok=True)
 
-# Model
-MODEL_NAME = "all-MiniLM-L6-v2"
-model = SentenceTransformer(MODEL_NAME)
+def loadEmbeddingModel(column, batch_size, df, EMBEDDINGS_PATH):
+    # Loading in embedding model
+    MODEL_NAME = "all-MiniLM-L6-v2"
+    model = SentenceTransformer(MODEL_NAME)
 
-# Trend encoding
-trends_df = pd.read_csv(TRENDS_INPUT_PATH)
-trend_texts = trends_df["summary_700char"].tolist()
-trend_embeddings = model.encode(
-    trend_texts,
-    normalize_embeddings=True,
-    show_progress_bar=True
-)
+    column_text = df[column].tolist()
+    embeddings = model.encode(
+        column_text,
+        batch_size = batch_size,
+        normalize_embeddings=True,
+        show_progress_bar=True
+    )
+    np.save(EMBEDDINGS_PATH, embeddings)
+    return 
 
-np.save(TREND_EMBEDDINGS_PATH, trend_embeddings)
+def concatenateCols(df, use_cols):
 
-# Articles encoding
+    for i in use_cols:
+        df["text"] += (
+            df[i].fillna("") + " " 
+        )
+    cols_text = df["text"].tolist()
+    return cols_text
+
+trend_df = pd.read_csv(TRENDS_INPUT_PATH)
 articles_df = pd.read_csv(ARTICLES_INPUT_PATH)
+usecols = ["prod_name", "product_type_name", "product_group_name", "colour_group_name", "garment_group_name", "detail_desc"]
 
-# Build text descriptions from catalog metadata
-articles_df["catalog_text"] = (
-    articles_df["prod_name"].fillna("") + " " +
-    articles_df["product_type_name"].fillna("") + " " +
-    articles_df["colour_group_name"].fillna("") + " " +
-    articles_df["graphical_appearance_name"].fillna("") + " " +
-    articles_df["detail_desc"].fillna("")
-)
+concat_articles = concatenateCols(articles_df, usecols)
 
-catalog_texts = articles_df["catalog_text"].tolist()
-
-catalog_embeddings = model.encode(
-    catalog_texts,
-    batch_size=256,
-    normalize_embeddings=True,
-    show_progress_bar=True
-)
-
-# Save catalog embeddings & ID mapping
-np.save(ARTICLE_EMBEDDINGS_PATH, catalog_embeddings)
-articles_df[["article_id", "product_code", "prod_name", "product_type_name"]].to_csv(
-    ARTICLE_MAPPINGS_PATH, index=False
-)
+loadEmbeddingModel("summary_700char", None, None, trend_df, TREND_EMBEDDINGS_PATH)
+loadEmbeddingModel(concat_articles, 256, articles_df, ARTICLE_EMBEDDINGS_PATH)
