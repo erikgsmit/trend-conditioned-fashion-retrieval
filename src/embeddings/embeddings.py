@@ -3,7 +3,6 @@ import pandas as pd
 import numpy as np
 from sentence_transformers import SentenceTransformer
 
-# Paths
 TRENDS_INPUT_PATH = "data/raw/trends_master.csv"
 ARTICLES_INPUT_PATH = "data/raw/articles.csv"
 
@@ -27,14 +26,14 @@ def loadEmbeddingModel(column, batch_size, df, EMBEDDINGS_PATH):
     np.save(EMBEDDINGS_PATH, embeddings)
     return 
 
-def concatenateCols(df, use_cols):
+def concatenateCols(df, target_col_name, use_cols):
+    df[target_col_name] = ""
 
-    for i in use_cols:
-        df["text"] += (
-            df[i].fillna("") + " " 
+    for col in use_cols:
+        df[target_col_name] += (df[col].fillna("").astype(str) + " " 
         )
-    cols_text = df["text"].tolist()
-    return cols_text
+    df[target_col_name] = df[target_col_name].str.strip()
+    return df
 
 trend_df = pd.read_csv(TRENDS_INPUT_PATH)
 articles_df = pd.read_csv(ARTICLES_INPUT_PATH)
