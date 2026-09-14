@@ -2,10 +2,38 @@ import pandas as pd
 import numpy as np
 
 def compute_similarity(article_embeddings, trend_embeddings):
+    """
+    Computes the cosine similarity matrix between article and trend embeddings.
+
+    Arguments:
+        article_embeddings: A 2D NumPy array of shape (n_articles, embedding_dim) 
+        trend_embeddings: A 2D NumPy array of shape (n_trends, embedding_dim)
+
+    Returns:
+        np.ndarray: A 2D NumPy array of shape (n_articles, n_trends) containing pairwise cosine similarity scores.
+    """
+    
     return np.dot(article_embeddings, trend_embeddings.T)
 
 
 def build_annotations(similarity_matrix, trends_df, articles_df, threshold):
+    """
+    Builds an annotation DataFrame assigning primary and multi-label trends to articles.
+    Identifies the highest-scoring trend for each article, applies a similarity threshold 
+    to classify matches versus baseline items, and appends binary indicator flags for every 
+    individual trend in the dataset.
+
+    Arguments:
+        similarity_matrix: A 2D NumPy array of shape (n_articles, n_trends)
+        trends_df: DataFrame containing trend metadata
+        articles_df: DataFrame containing catalog metadata
+        threshold: Minimum similarity score required to qualify as an active trend match.
+
+    Returns:
+        pd.DataFrame: Annotated DataFrame containing article metadata, top trend assignments, 
+        similarity scores, and boolean match flags.
+    """
+
     top_trend_indices = np.argmax(similarity_matrix, axis=1)
     top_scores = np.max(similarity_matrix, axis=1)
 
@@ -30,6 +58,10 @@ def build_annotations(similarity_matrix, trends_df, articles_df, threshold):
 
 
 def verify_quality(similarity_matrix, top_n, trends_df, articles_df):
+    """
+    Prints the top matching catalog items for each trend for quality verification.
+    """
+
     for i, name in enumerate(trends_df["trend_name"]):
         top_items = np.argsort(similarity_matrix[:, i])[::-1][:top_n]
         print(f"\n[{name}]")
@@ -41,6 +73,17 @@ def verify_quality(similarity_matrix, top_n, trends_df, articles_df):
 
 
 def main(top_n, threshold):
+    """
+    Executes the trend-matching pipeline and saves article annotations as CSV.
+
+    Orchestrates the annotation process by:
+        1. Loading precomputed embeddings and raw CSV metadata.
+        2. Calculating the pairwise similarity matrix between articles and trends.
+        3. Generating trend match annotations with binary multi-trend flags.
+        4. Saving the final annotated dataset to a CSV file.
+        5. Printing the top-N matches per trend for inspection.
+    """
+
     trend_embeddings = np.load("data/processed/trend_embeddings.npy")
     article_embeddings = np.load("data/processed/catalog_embeddings.npy")
     trends_df = pd.read_csv("data/raw/trends_master.csv")
@@ -49,11 +92,11 @@ def main(top_n, threshold):
     similarity_matrix = compute_similarity(article_embeddings, trend_embeddings)
     annotations_df = build_annotations(similarity_matrix, trends_df, articles_df, threshold)
 
-    output_path = "data/processed/article_trend_annotations.csv"
-    annotations_df.to_csv(output_path, index=False)
+    OUTPUT_PATH = "data/processed/article_trend_annotations.csv"
+    annotations_df.to_csv(OUTPUT_PATH, index=False)
     
     verify_quality(similarity_matrix, top_n, trends_df, articles_df)
-    print(f"DELIVERABLE 1 CREATED: {output_path}")
+    print(f"Successfully saved as:\n  - {OUTPUT_PATH}\n")
     
 
 if __name__ == "__main__":
