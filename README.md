@@ -29,8 +29,36 @@ Interests: A Multi-Embedding Retrieval Framework at Pinterest* (KDD
   history and product catalog. [Link](https://www.kaggle.com/competitions/h-and-m-personalized-fashion-recommendations/data) <!-- confirm this is the right dataset/link -->
 - Fashion trend annotations - constructed as part of this project (see `data/`).
 
-Raw and processed data are gitignored (see below); see `data/README.md`
-(or add one) for instructions on downloading/regenerating them locally.
+## Data Pipeline & Trend Annotations 
+The raw H&M transaction data contains purchase history but lacks explicit trend annotations. As part of this project, we constructed a **Trend Conditioned Dataset Pipeline** that maps editorial fashion trends to the H&M product catalog and transation logs. 
+
+## Pipeline Workflow 
+1. **Trend Definition**: 10 editorial fashion trend summaries (700 characters each) collected in `data/raw/trends_master.csv`.
+2. **Catalog Contactentation**: Combine H&M text attributes (`prod_name`, `product_type_name`, `product_group_name`, `colour_group_name`, `garment_group_name`, `detail_desc`) into a unified payload string per item. 
+3. **Dense Vector Encodings**: Vectorize trend summaries and catalog items into 384-dimensional dense embeddings `all-MiniLM-L6-v2` (`trend_embeddings.npy` and `article_embeddings.npy`).
+4. **Similarity Mapping**: Compute Cosine Similarity between all catalog products ($N=105,542$) and trend vectors ($K=10$).
+5. **Trend Annotation**: Assign primary trend labels and multi-label boolean flags based on similarity threshold ($\ge 0.40$). Low-confidence items are labeled as `Baseline`.
+6. **Transaction Conditioning**: Perform a `LEFT JOIN` linking transaction records (`transactions_train.csv`) with trend annotations to track temporal demain and train trend conditioned retrieval models.
+
+## Generated Deliverables (stored in `data/processed/`)
+* `trend_embeddings.npy`: $(10 \times 384)$ matrix of trend vector representations.
+* `article_embeddings.npy`: $(105,542 \times 384)$ matrix of H&M catalog vector representations.
+* `article_trend_annotations.csv` (**Deliverable 1**): Annotated H&M catalog containing primary trend matches, similarity scores, and multi-label boolean flags.
+* `trend_article_transactions.csv` (**Deliverable 2**): Full H&M transaction logs enriched with trend metadata for model training and backtesting.
+
+## How to Generate Data Locally 
+Ensure raw files (`articles.csv`, `trends_master.csv`, `transactions_train.csv`) are present in `data/raw/`, then run:
+
+```bash
+# Generate vector embeddings for trends and catalog
+python src/embeddings/trends_embeddings.py
+python src/embeddings/embeddings.py
+
+# Generate Deliverable 1 (Article Annotations)
+python src/generate/generate_trend_article_annotations.py
+
+# Generate Deliverable 2 (Enriched Transactions)
+python src/generate/generate_trend_article_transactions.py
 
 ## Repository structure
 ```
