@@ -39,25 +39,32 @@ def loadEmbeddingModel(column, batch_size, df, EMBEDDINGS_PATH):
 
 def concatenateCols(df, target_col_name, use_cols):
     """
-    Concatenates multiple DataFrame columns into a single whitespace-separated string column.
-    Missing values (NaNs) are filled with empty strings before joining. Leading and trailing 
-    whitespace is stripped from the final combined string.
+    Concatenates multiple DataFrame columns into a single target payload string.
+    
+    This function safely converts column inputs into strings, filling missing values (NaNs) 
+    with empty strings, performs row-wise concatenation and normalises formatting by collapsing 
+    duplicate internal whitespaces and trimming leading/trailing spaces. 
 
-    Arguments:
-        df: The pandas DataFrame containing the columns to concatenate.
-        target_col_name: The name of the new column to store the joined text.
-        use_cols: A list of column names in `df` to be concatenated in order.
+    Parameters:
+        df (pd.DataFrame): The input DataFrame containing the columns to combine.
+        target_col_name (str): The name of the new column created to store concatenated text payloads.
+        use_cols (list[str]): An ordered list of column names in `df` to merge.
 
     Returns:
-        pd.DataFrame: The modified DataFrame containing the new concatenated column.
+        pd.DataFrame: The modified DataFrame containing the newly created `target_col_name` column.
     """
+    #Ensure use_cols is evaluated over a DataFrame structure
+    sub_df = df[use_cols].copy()
 
-    df[target_col_name] = ""
+    sub_df = sub_df.fillna("").astype(str)
 
-    for col in use_cols:
-        df[target_col_name] += (df[col].fillna("").astype(str) + " " 
-        )
-    df[target_col_name] = df[target_col_name].str.strip()
+    #Join row-wise across columns if multiple, or convert directly if single
+    if isinstance(sub_df, pd.DataFrame):
+        df[target_col_name] = sub_df.agg(" ".join, axis=1)
+    else:df[target_col_name] = sub_df
+
+    #Collapse multiple consecutive spaces into a single space and trim edges
+    df[target_col_name] = df[target_col_name].str.replace(r"\s+", " ", regex=True).str.strip()
     return df
 
 
