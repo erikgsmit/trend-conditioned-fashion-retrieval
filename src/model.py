@@ -5,8 +5,6 @@ Currently just the field-embedding layer: turns the integer feature codes
 `src/data.py` already encodes (via `Vocab`) into equal-dimension "field"
 vectors, the input DHEN's feature-crossing block will consume next.
 
-
-
 """
 
 from __future__ import annotations

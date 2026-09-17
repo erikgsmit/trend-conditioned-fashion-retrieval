@@ -89,7 +89,9 @@ def test_gather_item_features_roundtrip():
 
     assert set(features.keys()) == set(catalog.features.keys())
     for col, codes in features.items():
-        assert torch.equal(codes, torch.from_numpy(catalog.features[col][rows.numpy()]).long())
+        assert torch.equal(
+            codes, torch.from_numpy(catalog.features[col][rows.numpy()]).long()
+        )
 
     out = embed(features)
     assert out.shape == (len(rows), len(catalog.feature_vocabs), FIELD_DIM)
@@ -126,8 +128,7 @@ def test_condition_embedding_is_a_separate_table_from_item_features():
     # this synthetic catalog, but must not be the same nn.Embedding --
     # updating one must not affect the other.
     assert (
-        condition_embed.embeddings[CONDITION_COL]
-        is not item_embed.embeddings["group"]
+        condition_embed.embeddings[CONDITION_COL] is not item_embed.embeddings["group"]
     )
 
 
