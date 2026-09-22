@@ -85,7 +85,7 @@ def main(top_n, threshold):
     """
 
     trend_embeddings = np.load("data/processed/trend_embeddings.npy")
-    article_embeddings = np.load("data/processed/catalog_embeddings.npy")
+    article_embeddings = np.load("data/processed/article_embeddings.npy")
     trends_df = pd.read_csv("data/raw/trends_master.csv")
     articles_df = pd.read_csv("data/raw/articles.csv")
 
