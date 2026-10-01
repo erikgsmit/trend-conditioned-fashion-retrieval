@@ -52,13 +52,16 @@ pip install -r requirements.txt
 We coordinate on Slack, workspace `H&M Project (DD2430, Group 15)`, channel `#development`.
 Ask a teammate for an invite if you're not in it yet.
 
-## Workflow
-- Work on feature branches (`git checkout -b <type>/<short-description>`),
-  open a pull request into `main`, and get at least one teammate's review
-  before merging.
-- Keep `main` in a working state at all times.
-- Large or private data (H&M catalog, purchase history) does not belong
-  in the repo, see `.gitignore`. Document where to get it / how to
-  regenerate it instead of committing it.
+## Contributing
+See [CONTRIBUTING.md](CONTRIBUTING.md) for how we work: issues, branch
+naming, commit messages, pull requests, reviews, and rules for data and
+GCP. In short:
+- Every piece of work starts as an issue.
+- Branch from `main` as `<type>/<issue>-<short-description>`
+  (e.g. `feat/12-gcp-data-storage`).
+- Open a pull request into `main` with `Closes #<issue>`, and get one
+  teammate's approval before merging.
+- Keep `main` in a working state at all times. Never commit data or
+  credentials.
 
 ## License
