@@ -35,8 +35,9 @@ def build_df(ANNOTATIONS_PATH, df, index_label):
 
     # Clean unassigned or missing matches
     trend_conditioned_df["primary_trend_name"] = trend_conditioned_df["primary_trend_name"].fillna("Baseline")
+    trend_conditioned_df["primary_trend_id"] = trend_conditioned_df["primary_trend_id"].fillna("BASELINE")
     trend_conditioned_df["is_trend_match"] = trend_conditioned_df["is_trend_match"].fillna(False)
-
+    
     return trend_conditioned_df
 
 
