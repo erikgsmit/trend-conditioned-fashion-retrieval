@@ -47,7 +47,8 @@ def build_annotations(similarity_matrix, trends_df, articles_df, threshold):
         "is_trend_match": top_scores >= threshold
     })
 
-    annotations_df.loc[~annotations_df["is_trend_match"], "primary_trend_name"] = "Baseline"  # If below threshold, mark as Baseline/No Match
+    no_match = ~annotations_df["is_trend_match"]
+    annotations_df.loc[no_match, ["primary_trend_id", "primary_trend_name"]] = ["BASELINE", "Baseline"]
 
     # Add binary flags for all 10 trends
     for i, name in enumerate(trends_df["trend_name"]):

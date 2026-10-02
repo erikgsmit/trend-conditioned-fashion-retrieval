@@ -4,6 +4,13 @@ pandas
 scipy
 scikit-learn
 matplotlib
+sentence-transformers
+
+# Visualization & Flowcharts
+graphviz  # Note: Requires Graphviz system binary installed on host system
+
+# Testing & Quality Assurance
+pytest
 
 # Notebooks
 jupyter
