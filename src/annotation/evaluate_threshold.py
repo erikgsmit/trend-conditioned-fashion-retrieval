@@ -5,6 +5,20 @@ from annotate_articles_with_trends import compute_similarity
 
 
 def compare_thresholds(similarity_matrix, trends_df, articles_df, thresholds):
+    """
+    Compares mapped article counts and coverage across similarity thresholds,
+    including results per trend, per clothing group, and losses between thresholds.
+
+    Arguments:
+        similarity_matrix: Array of article-to-trend similarity scores.
+        trends_df: DataFrame containing trend metadata.
+        articles_df: DataFrame containing article metadata and clothing groups.
+        thresholds: List of similarity thresholds to compare.
+
+    Returns:
+        tuple: DataFrames containing overall, per-trend, and per-group results.
+    """
+
     top_scores = np.max(similarity_matrix, axis=1)
     top_trend_indices = np.argmax(similarity_matrix, axis=1)
     article_groups = articles_df["index_group_name"].values
@@ -69,6 +83,15 @@ def compare_thresholds(similarity_matrix, trends_df, articles_df, thresholds):
 
 
 def print_results(sum_mapped, articles_mapped_per_trend, articles_mapped_per_group):
+    """
+    Prints threshold comparison results for manual inspection.
+
+    Arguments:
+        sum_mapped: Overall mapping results.
+        articles_mapped_per_trend: Mapping results per trend.
+        articles_mapped_per_group: Mapping results per clothing group.
+    """
+    
     mapping_coverage = sum_mapped.to_string(index=False)
     articles_per_top_trend = articles_mapped_per_trend.to_string(index=False)
     coverage_per_group = articles_mapped_per_group.pivot(
@@ -83,6 +106,17 @@ def print_results(sum_mapped, articles_mapped_per_trend, articles_mapped_per_gro
 
 
 def main():
+    """
+    Executes the threshold comparison pipeline and saves the results as CSV.
+
+    Orchestrates the comparison process by:
+        1. Loading precomputed embeddings and raw CSV metadata.
+        2. Calculating the pairwise similarity matrix between articles and trends.
+        3. Comparing mapping coverage across the selected thresholds.
+        4. Saving overall, per-trend, and per-group results as separate CSV files.
+        5. Printing the comparison results for inspection.
+    """
+
     trend_embeddings = np.load("data/processed/trend_embeddings.npy")
     article_embeddings = np.load("data/processed/article_embeddings.npy")
     trends_df = pd.read_csv("data/raw/trends_master.csv")
