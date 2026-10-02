@@ -1,5 +1,5 @@
-import os
 import pandas as pd
+import os
 
 
 def build_df(ANNOTATIONS_PATH, df, index_label):

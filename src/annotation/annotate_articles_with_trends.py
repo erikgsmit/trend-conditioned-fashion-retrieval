@@ -1,5 +1,6 @@
 import pandas as pd
 import numpy as np
+import os
 
 def compute_similarity(article_embeddings, trend_embeddings):
     """
@@ -93,6 +94,7 @@ def main(top_n, threshold):
     similarity_matrix = compute_similarity(article_embeddings, trend_embeddings)
     annotations_df = build_annotations(similarity_matrix, trends_df, articles_df, threshold)
 
+    os.makedirs("data/processed", exist_ok=True)
     OUTPUT_PATH = "data/processed/article_trend_annotations.csv"
     annotations_df.to_csv(OUTPUT_PATH, index=False)
     
