@@ -1,3 +1,24 @@
+# Core
+numpy
+pandas
+scipy
+scikit-learn
+matplotlib
+sentence-transformers
+
+# Visualization & Flowcharts
+graphviz  # Note: Requires Graphviz system binary installed on host system
+
+# Testing & Quality Assurance
+pytest
+
+# Notebooks
+jupyter
+ipykernel
+
+# Utilities
+python-dotenv
+tqdm
 anyio==4.15.1
 appnope==1.0.0
 argon2-cffi==25.1.0
