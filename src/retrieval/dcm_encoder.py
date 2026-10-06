@@ -1,9 +1,32 @@
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from src.model import pool_history
+
+"""
+Differentiable Clustering Module (DCM) for Trend Conditioned Fashion Retrieval.
+
+This module implements the implicit user interest stream, converting left-padded 
+purchase history sequences into K latent, unconditioned user interest vectors 
+representing distinct style preferences
+"""
 
 class DCMEncoder(nn.Module):
+    """_summary_
+    Differentiable Clustering Module (DCM) User Interest Encoder
+
+    Extracts K unconditioned latent user interest vectors from a user's chronological 
+    purchase history ('history_article_ids') using soft-assignment attention over
+    learnable clusters anchors in embedding space.
+
+    Attributes:
+        item_embeddings (nn.Embedding): Embedding lookup-layer catalog items/article IDs.
+        num_interests (int): Number of latent user interest clusters heads (K).
+        embed_dim (int): dimension of item embedding space.
+        output_dim (int): dimension of output joint retrieval space (D).
+        latent_clusters (nn.Parameter): Learnable clusters anchors in embedding space 
+        of shape '(num_interests, embed_dim)'.
+        proj (nn.Linear): Linear projection mapping pooled cluster embeddings to 'output_dim'.
+    """
     def __init__(
             self, 
             item_embed_layer: nn.Embedding,
@@ -26,6 +49,26 @@ class DCMEncoder(nn.Module):
         self.proj = nn.Linear(self.embded_dim, output_dim)
 
     def forward(self, history_ids: torch.Tensor, history_len: torch.Tensor) -> torch.Tensor:
+        """
+        Forward pass transforming purchase sequences into K-latent user interest vectors.
+
+        Computes cosine similarity between purchase sequence item embeddings and K learnable 
+        latent cluster anchors, applied left-padded sequence masking, pools items using 
+        softmax attention weights, and projects the resulting vectors to unit-normalized
+        retrieval representations.
+
+        Args:
+            history_ids (torch.Tensor): Integer tensor of shape '(batch_size, max_len)'
+            containing left-padded past purchase article IDs.
+            history_len (torch.Tensor): 1D integer tensor of shape '(batch_size)', specifying
+            the actual number of valid (non-padding) past purchases per user.
+
+        Returns:
+            torch.Tensor: L2-normalized user interest representation tensor of shape 
+            '(batch_size, num_interests, output_dim)' where each vector has 
+            unit L2 norm (||u_i^(k)||_2 = 1.0). For zero-history users '(history_len == 0)'
+            returns zero-filled tensor of shape '(num_interests, output_dim)' safely.
+        """
         batch_size, max_len = history_ids
 
         #step 1: embed historial items (batch_size, max_len, embed_dim)
