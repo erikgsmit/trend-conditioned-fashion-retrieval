@@ -1,7 +1,7 @@
 import pytest
 import numpy as np 
 import pandas as pd
-from src.generate.annotate_articles_with_trends import compute_similarity, build_annotations
+from src.annotation.annotate_articles_with_trends import compute_similarity, build_annotations
 
 def testComputeSimilarityShapeAndRange():
     "Verify similarity matrix dimensions and normalize dot product [-1.0, 1.0]"
