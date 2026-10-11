@@ -11,7 +11,7 @@ representing distinct style preferences
 """
 
 class DCMEncoder(nn.Module):
-    """_summary_
+    """
     Differentiable Clustering Module (DCM) User Interest Encoder
 
     Extracts K unconditioned latent user interest vectors from a user's chronological 

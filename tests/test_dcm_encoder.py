@@ -4,11 +4,12 @@ import torch.nn as nn
 from src.retrieval.dcm_encoder import DCMEncoder
 
 @pytest.fixture
+#Mock DCMEncoder used for testing 
 def dummy_setup():
-    vocab_size = 100
-    embed_dim = 16
+    vocab_size = 100 #number of catalog items
+    embed_dim = 16 
     output_dim = 32
-    num_interests = 4
+    num_interests = 4 #number of cluster centers
 
     item_embed_layer = nn.Embedding(vocab_size, embed_dim, padding_idx=0)
     encoder = DCMEncoder(
@@ -23,7 +24,17 @@ def dummy_setup():
         "num_interests": num_interests,
         "encoder": encoder
     }
+"""
+Tests tensor dimensionality and output vector of unit-length properties.
 
+How it works:
+    1. Generates a batch of 3 mock users with left-padded purchase history of length 10
+    2. Passes history_ids and history_len into the encoder
+    3. Assertion 1: verifies the encoder output a 3d tensor of shape 
+    (batch_size, num_interests, output-dim)
+    4. Assertion 2: calculates L2-norm across all output embedding dim and confirms
+    that every generated interest vector equals 1.0
+"""
 def test_dcm_encoder_output_shape_and_normalization(dummy_setup):
     encoder = dummy_setup["encoder"]
     num_interests = dummy_setup["num_interests"]
@@ -47,6 +58,18 @@ def test_dcm_encoder_output_shape_and_normalization(dummy_setup):
     expected_norms = torch.ones(batch_size, num_interests)
     assert torch.allclose(norms, expected_norms, atol=1e-5)
 
+"""
+Cold-start user handling to prevent numerical instability or invalid outputs
+
+How it works:
+    1. Consctructs a batch where user 1 has no valid transaction history 
+    2. Runs the forward pass
+    3. Assertion 1: confirms the masking zero-length sequence does not cause
+    division by zero or produce NaN outputs during softmax attention
+    4. Assertion 2: verifies that selecting user 1 returns an all-zero tensor 
+    5. Assertion 3: checks all active users in the same batch maintain their
+    expected L2 unit norm 
+"""
 def test_dcm_encoder_zero_history_safely(dummy_setup):
     encoder = dummy_setup["encoder"]
     num_interests = dummy_setup["num_interests"]
