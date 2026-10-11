@@ -69,7 +69,7 @@ class DCMEncoder(nn.Module):
             unit L2 norm (||u_i^(k)||_2 = 1.0). For zero-history users '(history_len == 0)'
             returns zero-filled tensor of shape '(num_interests, output_dim)' safely.
         """
-        batch_size, max_len = history_ids
+        batch_size, max_len = history_ids.shape
 
         #step 1: embed historial items (batch_size, max_len, embed_dim)
         seq_embeds = self.item_embeddings(history_ids)
