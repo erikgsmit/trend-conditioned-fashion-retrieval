@@ -89,7 +89,7 @@ class DCMEncoder(nn.Module):
 
         #mask padding slots with large negative values for softmax assignment
         mask_expanded = mask.unsqueeze(-1)  # (batch_size, max_len, 1)
-        sim_masked = sim.masked_fill(~mask_expanded, -1e9)
+        sim_masked = sim.masked_fill(~mask_expanded, -1e4)
 
         #softmax over sequence dimension -> (batch_size, max_len, K)
         attn_weights = F.softmax(sim_masked, dim=1)
@@ -105,7 +105,11 @@ class DCMEncoder(nn.Module):
         #step 5: project to output retrieval dimension and L2-normalize
         #(batch_size, K, output_dim)
         user_interests = self.proj(cluster_pooled)
-        return F.normalize(user_interests, p=2, dim=-1)
+
+        norms = torch.norm(user_interests, p=2, dim=-1, keepdim=True).clamp(min=1e-12)
+        user_interests_normalized = user_interests / norms
+        
+        return user_interests_normalized * has_history
 
 
 

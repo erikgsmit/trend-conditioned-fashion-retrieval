@@ -47,3 +47,38 @@ def test_dcm_encoder_output_shape_and_normalization(dummy_setup):
     expected_norms = torch.ones(batch_size, num_interests)
     assert torch.allclose(norms, expected_norms, atol=1e-5)
 
+def test_dcm_encoder_zero_history_safely(dummy_setup):
+    encoder = dummy_setup["encoder"]
+    num_interests = dummy_setup["num_interests"]
+    output_dim = dummy_setup["output_dim"]
+
+    history_ids = torch.tensor([
+        [0, 0, 10, 20, 30, 40],
+        [0, 0, 0, 0, 0, 0],
+        [0, 5, 15, 25, 35, 45],
+    ])
+
+    history_len = torch.tensor([4, 0, 5])
+
+    out = encoder(history_ids, history_len)
+
+    assert not torch.isnan(out).any()
+
+    zero_user_vectors = out[1]
+    expected_zeros = torch.zeros((num_interests, output_dim))
+    assert torch.allclose(zero_user_vectors, expected_zeros, atol=1e-5)
+
+def test_dcm_encoder_left_padded_seq_masking(dummy_setup):
+    encoder = dummy_setup["encoder"]
+
+    history_a = torch.tensor([[0, 0, 12, 34, 56]])
+    len_a = torch.tensor([3])
+
+    history_b = torch.tensor([[99, 99, 12, 34, 56]])
+    len_b = torch.tensor([3])
+
+    out_a = encoder(history_a, len_a)
+    out_b = encoder(history_b, len_b)
+
+    assert torch.allclose(out_a, out_b, atol=1e-5)
+
