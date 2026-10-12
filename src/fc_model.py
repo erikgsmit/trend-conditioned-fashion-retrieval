@@ -35,6 +35,10 @@ Usage:
     cross = FeatureCrossing(192, cfg, num_fields=6)
     out = cross(x)                              # (B, cross.output_dim)
 
+    # or fields that are already projected, e.g. from FieldEmbedding
+    cross = FeatureCrossing(None, cfg, num_fields=6)
+    out = cross(fields)                         # fields: (B, 6, field_dim)
+
 Run `python -m src.model` for a shape/parameter-count test.
 """
 
@@ -316,7 +320,7 @@ class FeatureCrossing(nn.Module):
 
     def __init__(
         self,
-        in_dims: Union[int, Sequence[int]],
+        in_dims: Union[int, Sequence[int], None],
         config: Optional[FeatureCrossingConfig] = None,
         num_fields: Optional[int] = None,
     ):
@@ -336,7 +340,21 @@ class FeatureCrossing(nn.Module):
         config = config or FeatureCrossingConfig()
         self.config = config
 
-        if isinstance(in_dims, int):
+        if in_dims is None:
+            # Pass-through
+            n_fields = num_fields or config.num_fields
+            if n_fields is None:
+                raise ValueError(
+                    "in_dims=None means the caller already produced the fields, "
+                    "so the number of fields must be given via num_fields= or "
+                    "config.num_fields"
+                )
+            if n_fields < 1:
+                raise ValueError(f"num_fields must be >= 1, got {n_fields}")
+            self.projections = None
+            self.split_single_input = False
+
+        elif isinstance(in_dims, int):
             n_fields = num_fields or config.num_fields
             if n_fields is None:
                 raise ValueError(
@@ -408,6 +426,21 @@ class FeatureCrossing(nn.Module):
         Returns:
             The fields, shaped (B, num_fields, field_dim).
         """
+        if self.projections is None:
+            if not isinstance(x, torch.Tensor):
+                raise TypeError(
+                    f"this FeatureCrossing was built with in_dims=None, so "
+                    f"forward() expects one already-projected "
+                    f"(B, {self.num_fields}, {self.config.field_dim}) tensor, "
+                    f"got {type(x).__name__}"
+                )
+            expected = (self.num_fields, self.config.field_dim)
+            if x.ndim != 3 or x.shape[1:] != torch.Size(expected):
+                raise ValueError(
+                    f"expected fields shaped (B, {expected[0]}, {expected[1]}), "
+                    f"got {tuple(x.shape)}"
+                )
+            return x
         if self.split_single_input:
             if not isinstance(x, torch.Tensor):
                 raise TypeError(
