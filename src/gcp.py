@@ -112,8 +112,6 @@ class GCPConfig:
         # Fill in any prefix the YAML left out, so uri("models", ...) always works.
         self.prefixes = {**DEFAULT_PREFIXES, **(self.prefixes or {})}
 
-    # ------------------------------------------------------------------ loading
-
     @classmethod
     def from_dict(cls, cfg: dict, use_env: bool = True) -> "GCPConfig":
         """
@@ -201,8 +199,6 @@ class GCPConfig:
             )
         return self
 
-    # -------------------------------------------------------------------- names
-
     def uri(self, kind: str, *parts: str) -> str:
         """
         Build a gs:// URI inside one of the bucket's top-level folders.
@@ -236,8 +232,6 @@ class GCPConfig:
             cache_root = project_root() / cache_root
         return cache_root / rest
 
-    # ------------------------------------------------------------------ clients
-
     def storage_client(self):
         from google.cloud import storage
 
@@ -250,8 +244,6 @@ class GCPConfig:
         self.validate()
         return bigquery.Client(project=self.project_id, location=self.bigquery_location)
 
-    # --------------------------------------------------------------- file I/O
-
     def open(self, path: Union[str, Path], mode: str = "rb") -> IO:
         """
         Open a local path or a gs:// URI the same way, as a file object.
@@ -259,11 +251,15 @@ class GCPConfig:
         pandas, numpy and torch, e.g. `with cfg.open(uri) as f: np.load(f)`.
         """
         if is_gcs_uri(path):
-            import gcsfs
-
-            self.validate()
-            fs = gcsfs.GCSFileSystem(project=self.project_id)
-            return fs.open(str(path), mode)
+            if "a" in mode:
+                raise ValueError("appending to a bucket object is not supported")
+            bucket_name, _, blob_name = str(path)[len("gs://"):].partition("/")
+            blob = self.storage_client().bucket(bucket_name).blob(blob_name)
+            if "w" in mode:
+                # Objects are only written when the file is closed, so a flush()
+                # midway (pandas and TextIOWrapper call it) has nothing to do.
+                return blob.open(mode, ignore_flush=True)
+            return blob.open(mode)
         if "w" in mode or "a" in mode:
             Path(path).parent.mkdir(parents=True, exist_ok=True)
         return open(path, mode)
@@ -299,8 +295,6 @@ class GCPConfig:
         blob = self.storage_client().bucket(bucket_name).blob(blob_name)
         blob.upload_from_filename(str(local_path))
         return uri
-
-    # ---------------------------------------------------------------- BigQuery
 
     def query(self, sql: str):
         """Run a SQL query and return the result as a pandas DataFrame."""
