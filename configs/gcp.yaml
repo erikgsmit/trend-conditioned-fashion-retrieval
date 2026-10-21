@@ -1,0 +1,24 @@
+# Shared GCP settings: where our data, models and results live.
+# Load with:
+#   from src.gcp import GCPConfig
+#   cfg = GCPConfig.from_yaml()        # reads this file
+#
+# Nothing in here is secret.
+
+gcp:
+  project_id: student-course-project-1025    
+  bucket:  kth-group1-2026          
+  bigquery_dataset: bq_group1_kth_2026 
+  bigquery_location: EU          
+
+  # Top-level folders inside the bucket. Every script reads and writes
+  # under one of these, so the bucket keeps the same layout for everyone.
+  prefixes:
+    raw: data/raw              # Kaggle CSVs, images, trends_master.csv (never modified)
+    processed: data/processed  # annotations, embeddings, cached training arrays
+    models: models             # checkpoints
+    results: results           # evaluation metrics and figures
+
+  # Where files downloaded from the bucket are cached on the VM / laptop.
+  # Relative to the repo root, and gitignored.
+  local_cache_dir: data/cache

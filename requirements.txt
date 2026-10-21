@@ -6,6 +6,13 @@ scikit-learn
 matplotlib
 sentence-transformers
 
+# GCP (Cloud Storage, BigQuery)
+google-cloud-storage
+google-cloud-bigquery
+db-dtypes   # needed by BigQuery's to_dataframe()
+pyarrow
+gcsfs
+
 # Visualization & Flowcharts
 graphviz  # Note: Requires Graphviz system binary installed on host system
 
