@@ -40,33 +40,40 @@ The raw H&M transaction data contains purchase history but lacks explicit trend 
 5. **Trend Annotation**: Assign primary trend labels and multi-label boolean flags based on similarity threshold ($\ge 0.40$). Low-confidence items are labeled as `Baseline`.
 6. **Transaction Conditioning**: Perform a `LEFT JOIN` linking transaction records (`transactions_train.csv`) with trend annotations to track temporal demain and train trend conditioned retrieval models.
 
-## Generated Deliverables (stored in `data/processed/`)
-* `trend_embeddings.npy`: $(10 \times 384)$ matrix of trend vector representations.
-* `article_embeddings.npy`: $(105,542 \times 384)$ matrix of H&M catalog vector representations.
-* `article_trend_annotations.csv` (**Deliverable 1**): Annotated H&M catalog containing primary trend matches, similarity scores, and multi-label boolean flags.
-* `trend_article_transactions.csv` (**Deliverable 2**): Full H&M transaction logs enriched with trend metadata for model training and backtesting.
+## Generated Deliverables (on GCP)
+All inputs and outputs live in our GCP project (see `configs/gcp.yaml`), not in the repo.
 
-## How to Generate Data Locally 
-Ensure raw files (`articles.csv`, `trends_master.csv`, `transactions_train.csv`) are present in `data/raw/`, then run:
+* `gs://kth-group1-2026/data/processed/embeddings/`: `trend_embeddings.npy` $(10 \times 384)$ and `article_embeddings.npy` $(105,542 \times 384)$, each with an ids file (`trend_ids.npy`, `article_ids.npy`) saying which trend or article each row belongs to.
+* BigQuery table `article_trend_annotations`: the H&M catalog with each article's primary trend, similarity score and multi-label trend flags.
+* BigQuery table `transactions_labeled`: every purchase (one row per customer, date and article) with its trend condition (`NO_TREND` if none) and its `train` / `val` / `test` split. All models train and evaluate on this table.
+
+## How to Generate Data
+Requires access to the GCP project. On a laptop, run `gcloud auth application-default login` once; on the VM on the other hand, the service account is used. Check access with `python -m src.gcp`. Then, from the repo root:
 
 ```bash
-# Generate vector embeddings for trends and catalog
-python src/embeddings/trends_embeddings.py
-python src/embeddings/embeddings.py
+# Embed trend summaries (bucket) and catalog items 
+python -m src.embeddings.embeddings
 
-# Generate Deliverable 1 (Article Annotations)
-python src/generate/generate_trend_article_annotations.py
+# article annotations -> BigQuery table 
+python -m src.annotation.annotate_articles_with_trends
 
-# Generate Deliverable 2 (Enriched Transactions)
-python src/generate/generate_trend_article_transactions.py
+# labelled transactions -> BigQuery table 
+python -m src.build_transactions_labeled
+
+# Optional analysis -> gs://kth-group1-2026/results/
+python -m src.annotation.evaluate_threshold
+python -m src.preprocessing.annotation_analysis
+```
 
 ## Repository structure
+
 ```
 src/                Source code (models, data loading, training, eval)
 notebooks/          Exploratory / analysis notebooks
 data/raw/           Raw, unmodified data (gitignored)
 data/processed/     Processed/derived data (gitignored)
 configs/            Config files (yaml/json) for experiments
+sql/                BigQuery SQL that builds our tables
 ```
 
 ## Setup
