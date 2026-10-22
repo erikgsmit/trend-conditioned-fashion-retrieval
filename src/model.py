@@ -50,7 +50,6 @@ class FieldEmbedding(nn.Module):
             (batch, num_fields, field_dim) for (batch,) codes, or
             (batch, L, num_fields, field_dim) for (batch, L) codes such as a
             purchase history. Fields are in the same order as `feature_cols`.
-            order as `feature_cols`.
         """
         fields = [self.embeddings[col](features[col]) for col in self.feature_cols]
         return torch.stack(fields, dim=-2)
