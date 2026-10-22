@@ -66,11 +66,11 @@ def gather_item_features(
         rows: int64 tensor of catalog row indices.
     Returns:
         col (str) -> int64 tensor of feature codes, one entry per
-        column in catalog.features.
+        column in catalog.features, on the same device as `rows`.
     """
     rows_np = rows.cpu().numpy()
     return {
-        col: torch.from_numpy(feat_arr[rows_np]).long()
+        col: torch.from_numpy(feat_arr[rows_np]).long().to(rows.device)
         for col, feat_arr in catalog.features.items()
     }
 
@@ -253,3 +253,4 @@ class CRModel(nn.Module):
     ) -> torch.Tensor:
         """A batch of customers and conditions -> (B, output_dim) unit-norm queries."""
         return self.user_tower(history, history_len, condition)
+    
