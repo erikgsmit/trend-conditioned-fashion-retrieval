@@ -47,7 +47,9 @@ class FieldEmbedding(nn.Module):
         Arguments:
             features: col -> int64 tensor of feature codes, one entry per column in `feature_cols`.
         Returns:
-            (batch, num_fields, field_dim) tensor, fields in the same
+            (batch, num_fields, field_dim) for (batch,) codes, or
+            (batch, L, num_fields, field_dim) for (batch, L) codes such as a
+            purchase history. Fields are in the same order as `feature_cols`.
             order as `feature_cols`.
         """
         fields = [self.embeddings[col](features[col]) for col in self.feature_cols]
