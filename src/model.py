@@ -219,3 +219,37 @@ class UserTower(nn.Module):
 
         stacked = torch.stack(fields, dim=1)            # (B, num_fields, d)
         return F.normalize(self.crossing(stacked), dim=-1)
+    
+class CRModel(nn.Module):
+    """
+    The Conditional Retrieval two-tower model.
+
+    Holds both towers and exposes them separately, because they are used at
+    different times: every article is encoded once and indexed, while a query
+    is encoded per request.
+    """
+    def __init__(
+        self,
+        catalog: Catalog,
+        cfg: FeatureCrossingConfig,
+        use_history: bool = True,
+        use_condition: bool = True,
+    ):
+        super().__init__()
+        self.item_tower = ItemTower(catalog, cfg)
+        self.user_tower = UserTower(
+            self.item_tower, cfg, use_history=use_history, use_condition=use_condition
+        )
+
+    def encode_items(self, rows: torch.Tensor) -> torch.Tensor:
+        """(B,) catalog rows -> (B, output_dim) unit-norm item vectors."""
+        return self.item_tower(rows)
+
+    def encode_queries(
+        self,
+        history: torch.Tensor,
+        history_len: torch.Tensor,
+        condition: torch.Tensor,
+    ) -> torch.Tensor:
+        """A batch of customers and conditions -> (B, output_dim) unit-norm queries."""
+        return self.user_tower(history, history_len, condition)

@@ -5,6 +5,7 @@ from src.data import Catalog, Vocab, ITEM_FEATURE_COLS
 from src.fc_model import FeatureCrossingConfig
 from src.model import ItemTower
 from src.model import ItemTower, UserTower
+from src.model import CRModel
 
 def fake_catalog(n_articles=100, n_values=20):
     """A small stand-in for the real catalog, so the towers can be tested
@@ -76,3 +77,35 @@ def test_condition_changes_the_query():
     a = user(history, history_len, torch.ones(4, dtype=torch.long))
     b = user(history, history_len, torch.full((4,), 5))
     assert not torch.allclose(a, b)
+    
+def test_crmodel_returns_comparable_vectors():
+    catalog = fake_catalog()
+    cfg = FeatureCrossingConfig.from_yaml("configs/model.yaml")
+    model = CRModel(catalog, cfg)
+    history, history_len, condition = _batch()
+
+    e = model.encode_items(torch.tensor([0, 1, 2, 3]))
+    q = model.encode_queries(history, history_len, condition)
+
+    assert e.shape == (4, cfg.output_dim)
+    assert q.shape == (4, cfg.output_dim)
+    assert torch.allclose(e.norm(dim=-1), torch.ones(4), atol=1e-5)
+    assert torch.allclose(q.norm(dim=-1), torch.ones(4), atol=1e-5)
+
+    scores = q @ e.T
+    assert scores.shape == (4, 4)
+    assert scores.min() >= -1.001 and scores.max() <= 1.001
+    
+def test_crmodel_every_parameter_gets_a_gradient():
+    """Catches a layer that was built and stored but never used in forward."""
+    catalog = fake_catalog()
+    cfg = FeatureCrossingConfig.from_yaml("configs/model.yaml")
+    model = CRModel(catalog, cfg)
+    history, history_len, condition = _batch()
+
+    q = model.encode_queries(history, history_len, condition)
+    e = model.encode_items(torch.tensor([0, 1, 2, 3]))
+    (q @ e.T).sum().backward()
+
+    missing = [n for n, p in model.named_parameters() if p.requires_grad and p.grad is None]
+    assert not missing, f"no gradient reached: {missing}"

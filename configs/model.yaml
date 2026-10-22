@@ -5,7 +5,7 @@
 feature_crossing:
   # Width of one feature field. Also the Transformer's model dimension -- this
   # is the paper's "256 hidden dims" for the encoder. Must divide by num_heads.
-  field_dim: 64            # paper: 256
+  field_dim: 64 # paper: 256
 
   # Only used when the block is built from a single concatenated input width
   # instead of a per-feature list of widths; then the input is split into this
@@ -13,30 +13,32 @@ feature_crossing:
   num_fields: null
 
   # --- 1st hierarchy: Transformer encoder || MLP -------------------------
-  num_heads: 4             # paper: 4
-  transformer_layers: 2    # paper: 2
+  num_heads: 4 # paper: 4
+  transformer_layers: 2 # paper: 2
   transformer_ff_dim: null # null => 4 * field_dim (the paper does not report it)
 
   # The MLP that runs in parallel in *both* hierarchies. mlp_layers counts
   # Linear layers, so 2 = one hidden layer + the output projection.
-  mlp_hidden_dim: 256      # paper: 1024
-  mlp_layers: 2            # paper: 2
+  mlp_hidden_dim: 256 # paper: 1024
+  mlp_layers: 2 # paper: 2
 
   # --- 2nd hierarchy: parallel MaskNet || MLP ----------------------------
-  masknet_blocks: 4            # paper: 4
-  masknet_hidden_dim: 64       # paper: 128
-  masknet_projection_ratio: 0.5  # paper: 0.5
+  masknet_blocks: 4 # paper: 4
+  masknet_hidden_dim: 64 # paper: 128
+  masknet_projection_ratio: 0.5 # paper: 0.5
 
   # --- Not in the paper --------------------------------------------------
   # Dropout in the Transformer and the MLPs. Worth raising if the block
   # overfits, which is plausible given how few input features we have.
   dropout: 0.0
-  # Final projection width. null keeps the block at num_fields * field_dim; set
-  # it to the retrieval embedding dim if the tower has no projection of its own.
-  output_dim: null
+  # Width of the vector each tower produces. Both towers must match, since
+  # the retrieval score is their dot product. The block projects to this
+  # from num_fields * field_dim, so the towers need no projection layer --
+  # which also keeps the user_only / trend_only variants (num_fields=1) working.
+  output_dim: 64
   # DHEN's published layer is  X_{n+1} = Norm(Ensemble_i(X_n) + ShortCut(X_n))
   # (Zhang et al. 2022, eq. 1-2). CR's Appendix A describes only the Ensemble
   # sum, dropping the ShortCut and the Norm. These two flags add them back;
   # both false = CR's text exactly, both true = DHEN's layer exactly.
-  residual: false        # DHEN's ShortCut term
-  hierarchy_norm: false  # DHEN's Norm term
+  residual: false # DHEN's ShortCut term
+  hierarchy_norm: false # DHEN's Norm term
