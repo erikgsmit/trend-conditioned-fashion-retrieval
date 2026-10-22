@@ -49,7 +49,7 @@ class FieldEmbedding(nn.Module):
             order as `feature_cols`.
         """
         fields = [self.embeddings[col](features[col]) for col in self.feature_cols]
-        return torch.stack(fields, dim=1)
+        return torch.stack(fields, dim=-2)
 
 
 def gather_item_features(
