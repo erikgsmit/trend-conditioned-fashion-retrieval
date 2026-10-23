@@ -1,46 +1,32 @@
 """
-Turns the raw H&M transaction log + article catalog into the (user history,
-target item, condition) examples the Conditional Retrieval (CR) baseline
-trains and evaluates on.
+Turns the BigQuery tables `articles`, `article_trend_annotations` and
+`transactions_labeled` into the (user history, target item, condition)
+examples the Conditional Retrieval (CR) baseline trains and evaluates on.
 
-When you want to use, run `python -m src.data` to build the cache, then call `load_cached()` to get a (Catalog, Sequences) pair.
-The Catalog is the encoded article catalog, and the Sequences is the encoded transaction log with each purchase's history, target item, and condition.
-After loading the cache, create a CRDataset with either the train or eval split to get PyTorch examples.
+Run
+    `python -m src.data`
+once to build the cache in the bucket (gs://<bucket>/data/processed/training/), then call
+    `load_cached(cfg)`
+to get a (Catalog, Sequences) pair and wrap it in `CRDataset(sequences, split)` with
+split "train", "val" or "test".
 
-Design decisions:
-
-  - CONDITION_COL = product_group_name. This is the CR "condition"
-    the explicit-interest label attached to each purchase. Currently it's read straight off
-    the item that was bought. It's a placeholder for the real fashion-trend
-    label until that dataset exists.
-
-  - Train/eval split: purchases before EVAL_START are train; purchases on
-    or after EVAL_START (the last EVAL_WINDOW_DAYS days of data) are eval.
-
-  - History is causal: a training example's history is only that customer's
-    purchases strictly before that specific purchase's own date. An eval
-    example's history is then frozen at the split date. This means that every eval example
-    for a given customer uses the same pre-split history, not other
-    eval-window purchases. This mirrors the paper's 14-day-train /
-    15th-day-eval setup and avoids leaking eval-window future purchases
-    into a user's representation.s
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-from pathlib import Path
-from typing import Optional
-
+import io
 import json
+from dataclasses import dataclass
+
 import numpy as np
 import pandas as pd
 import torch
-import gc
 
-CONDITION_COL = "product_group_name"
+from src.gcp import GCPConfig
 
-# No photos just yet
+CONDITION_COL = "condition"
+NO_TREND = "NO_TREND"
+
 ITEM_FEATURE_COLS = [
     "product_type_name",
     "product_group_name",
@@ -51,12 +37,9 @@ ITEM_FEATURE_COLS = [
 ]
 
 MAX_HISTORY_LEN = 50
-EVAL_WINDOW_DAYS = 7
-PAD_IDX = 0  # reserved in every Vocab
-
-
-def project_root() -> Path:
-    return Path(__file__).resolve().parents[1]
+PAD_IDX = 0  # reserved in every Vocab, and catalog row 0 is a padding article
+SPLITS = ("train", "val", "test")  # a purchase's split code is its index here
+CACHE_FOLDER = "training"  # under the bucket's processed/ prefix
 
 
 @dataclass
@@ -111,51 +94,62 @@ class Vocab:
 @dataclass
 class Catalog:
     """
-    Encoded article catalog, with integer codes for categorical features and
-    condition. Each article's row index is its "item ID" in the CR baseline.
+    Encoded article catalog. Each article's row index is its "item ID" in the
+    CR baseline. Row 0 is a padding article (every code PAD_IDX), so real
+    articles are rows 1..N, sorted by article_id.
     """
 
-    article_ids: np.ndarray  # ids of all articles (ids in csv), sorted ascending
+    article_ids: np.ndarray  # article_id strings by row ("" for the padding row)
     article_id_to_row: dict  # article_id -> row index in catalog
-    features: dict  # col -> np.ndarray of int32 feature codes
+    features: dict  # col -> np.ndarray of int32 feature codes, one per row
     feature_vocabs: dict  # col -> Vocab for that feature
-    condition: np.ndarray  # int32 condition codes for each article
-    condition_vocab: Vocab  # Vocab for the condition column
+    condition: np.ndarray  # int32 trend code of each article (NO_TREND if none)
+    condition_vocab: Vocab  # Vocab for the condition: the trends plus NO_TREND
 
 
-def load_catalog(data_raw: Path) -> Catalog:
+def _with_padding_row(codes: np.ndarray) -> np.ndarray:
+    """Prepend PAD_IDX, so row 0 is the padding article and real rows start at 1."""
+    return np.concatenate([[PAD_IDX], codes]).astype("int32")
+
+
+def load_catalog(cfg: GCPConfig) -> Catalog:
     """
-    Load the article catalog and encode its categorical features and
-    condition column into integer codes, returning a Catalog object.
-    So each row in the catalog corresponds to a unique article, and the
-    features and condition are encoded as integer codes.
+    Load the article catalog from BigQuery, with each article's trend as its
+    condition, and encode the categorical features and the condition into
+    integer codes.
 
     Arguments:
-        data_raw: The path to the raw data directory containing the articles.csv file.
+        cfg: The GCP config.
     Returns:
-        A Catalog object containing the article IDs, encoded features, and condition codes.
+        A Catalog whose row 0 is a padding article and rows 1..N are the
+        articles sorted by article_id.
     """
+    cols = ", ".join(f"a.{col}" for col in ITEM_FEATURE_COLS)
+    articles = cfg.query(f"""
+        SELECT
+          a.article_id,
+          {cols},
+          IF(t.is_trend_match, t.primary_trend_id, '{NO_TREND}') AS {CONDITION_COL}
+        FROM `{cfg.table("articles")}` AS a
+        LEFT JOIN `{cfg.table("article_trend_annotations")}` AS t
+          ON a.article_id = t.article_id
+    """)
+    # Sort here rather than in SQL: BigQuery may return rows in any order, and
+    # the purchase query numbers articles in this same article_id order.
+    articles = articles.sort_values("article_id").reset_index(drop=True)
 
-    # Read the articles.csv file into a pandas DataFrame (this preserves the original order).
-    articles = pd.read_csv(data_raw / "articles.csv")
-
-    # Build vocabularies (one for each feature) and encode the features (create dict of encoded arrays).
     feature_vocabs = {col: Vocab.build(articles[col]) for col in ITEM_FEATURE_COLS}
     features = {
-        col: feature_vocabs[col].encode(articles[col]) for col in ITEM_FEATURE_COLS
+        col: _with_padding_row(feature_vocabs[col].encode(articles[col]))
+        for col in ITEM_FEATURE_COLS
     }
-
-    # Build the condition vocabulary and encode the condition column.
     condition_vocab = Vocab.build(articles[CONDITION_COL])
-    condition = condition_vocab.encode(articles[CONDITION_COL])
+    condition = _with_padding_row(condition_vocab.encode(articles[CONDITION_COL]))
 
-    # Build a mapping from article_id to its row index (idx in all arrays) in the catalog, and get the array of article_ids.
-    article_ids = articles["article_id"].to_numpy()
-    article_id_to_row = {int(aid): i for i, aid in enumerate(article_ids)}
-
+    article_ids = np.concatenate([[""], articles["article_id"].to_numpy(dtype=str)])
     return Catalog(
         article_ids=article_ids,
-        article_id_to_row=article_id_to_row,
+        article_id_to_row={aid: row for row, aid in enumerate(article_ids) if row > 0},
         features=features,
         feature_vocabs=feature_vocabs,
         condition=condition,
@@ -163,15 +157,56 @@ def load_catalog(data_raw: Path) -> Catalog:
     )
 
 
-def _segment_starts(sorted_keys: np.ndarray) -> np.ndarray:
+def _read_purchases(cfg: GCPConfig) -> dict[str, np.ndarray]:
     """
-    Given a sorted array of keys (in our case, customer codes), return the indices where each new key starts.
-    This is used to identify the start of each customer's transactions in the sorted transaction log.
+    Read `transactions_labeled` as small integer columns.
+
+        customer: 0..C-1, customers numbered in customer_id order
+        day:      the purchase date as days since 1970-01-01
+        row:      the article's catalog row, 1..N in article_id order, the
+                  same numbering as load_catalog (row 0 is padding)
+        split:    0 = train, 1 = val, 2 = test (index into SPLITS)
 
     Arguments:
-        sorted_keys: A numpy array of sorted keys (e.g., customer codes).
+        cfg: The GCP config.
     Returns:
-        A numpy array of indices indicating the start of each new key in the sorted_keys array.
+        A dict of int32 numpy arrays, one entry per purchase, in no particular order.
+    """
+    df = cfg.query(f"""
+        WITH catalog AS (
+          SELECT article_id, ROW_NUMBER() OVER (ORDER BY article_id) AS item_row
+          FROM `{cfg.table("articles")}`
+        ),
+        customers AS (
+          SELECT customer_id, ROW_NUMBER() OVER (ORDER BY customer_id) - 1 AS customer
+          FROM (SELECT DISTINCT customer_id FROM `{cfg.table("transactions_labeled")}`)
+        )
+        SELECT
+          u.customer,
+          UNIX_DATE(p.t_dat) AS purchase_day,
+          c.item_row,
+          CASE p.split WHEN 'train' THEN 0 WHEN 'val' THEN 1 ELSE 2 END AS split
+        FROM `{cfg.table("transactions_labeled")}` AS p
+        JOIN catalog AS c ON c.article_id = p.article_id
+        JOIN customers AS u ON u.customer_id = p.customer_id
+    """)
+    return {
+        "customer": df["customer"].to_numpy(dtype="int32"),
+        "day": df["purchase_day"].to_numpy(dtype="int32"),
+        "row": df["item_row"].to_numpy(dtype="int32"),
+        "split": df["split"].to_numpy(dtype="int32"),
+    }
+
+
+def _segment_starts(sorted_keys: np.ndarray) -> np.ndarray:
+    """
+    Given a sorted array of keys (e.g. customer codes), return the indices
+    where each new key starts.
+
+    Arguments:
+        sorted_keys: A numpy array of sorted keys.
+    Returns:
+        A numpy array of the indices where a new key starts.
     """
     is_new = np.empty(len(sorted_keys), dtype=bool)
     is_new[0] = True
@@ -179,221 +214,115 @@ def _segment_starts(sorted_keys: np.ndarray) -> np.ndarray:
     return np.flatnonzero(is_new)
 
 
+def compute_history_ends(
+    customer: np.ndarray, day: np.ndarray, split: np.ndarray
+) -> tuple[np.ndarray, np.ndarray]:
+    """
+    For every purchase, find where its customer's history starts and ends in
+    the sorted purchase arrays. The history is rows[customer_start:history_end].
+
+    Assumes the purchases are sorted by (customer, day), so each customer's
+    purchases form one block, and that every split comes after the previous
+    one in time (train < val < test), so each split is a later part of the block.
+
+    Arguments:
+        customer: Per-purchase customer code, sorted.
+        day: Per-purchase date as an integer, sorted within each customer.
+        split: Per-purchase split code (0 = train, 1 = val, 2 = test).
+    Returns:
+        (customer_start, history_end), both int64 arrays of the same length:
+            customer_start: index of the customer's first purchase.
+            history_end: index one past the customer's last purchase that may
+                be in this purchase's history:
+                train: the first purchase on the same day, so same-day
+                       purchases are excluded;
+                val:   one past the customer's last train purchase;
+                test:  one past the customer's last val (or train) purchase.
+    """
+    n = len(customer)
+    idx = np.arange(n, dtype=np.int64)
+
+    seg_starts = _segment_starts(customer)
+    seg_lens = np.diff(np.append(seg_starts, n))
+    seg_id = np.repeat(np.arange(len(seg_starts)), seg_lens)
+    customer_start = seg_starts[seg_id].astype(np.int64)
+
+    # Index of the first purchase of each (customer, day) block.
+    new_day = np.empty(n, dtype=bool)
+    new_day[0] = True
+    new_day[1:] = (customer[1:] != customer[:-1]) | (day[1:] != day[:-1])
+    day_start = np.maximum.accumulate(np.where(new_day, idx, 0))
+
+    # Number of each customer's purchases in train, and in train + val.
+    n_train = np.add.reduceat((split == 0).astype(np.int64), seg_starts)
+    n_train_val = np.add.reduceat((split <= 1).astype(np.int64), seg_starts)
+
+    history_end = np.select(
+        [split == 0, split == 1],
+        [day_start, customer_start + n_train[seg_id]],
+        default=customer_start + n_train_val[seg_id],
+    )
+    return customer_start, history_end.astype(np.int64)
+
+
 @dataclass
 class Sequences:
     """
-    One row per transaction, globally sorted by (customer, date). Each
-    row carries enough to derive its own history window lazily, see
-    `history_rows`, used by CRDataset. The columns are:
-        - rows: article catalog row index of the purchased item
-        - condition: condition code of the purchased item
-        - is_eval: whether this transaction is in the evaluation window
-        - customer_start: start index of this customer's transactions
-        - pos: position of this transaction within the customer's history
-        - frozen_end: end index of the frozen (eval) history for this customer
-        - customer_code: integer code for the customer
-        - customer_id_vocab: mapping from customer code to customer ID
-        - split_date: the train/eval split date used to build this Sequences
+    One row per purchase, sorted by (customer, date). Each row carries enough
+    to derive its own history window lazily, see `history_rows`, used by
+    CRDataset.
     """
 
-    rows: np.ndarray  # article catalog row index of the purchased item
-    condition: np.ndarray  # condition code of the purchased item
-    is_eval: np.ndarray  # whether this transaction is in the evaluation window
-    customer_start: np.ndarray  # start index of this customer's transactions
-    pos: np.ndarray  # position of this transaction within the customer's history
-    frozen_end: np.ndarray  # end index of the frozen (eval) history for this customer
-    customer_code: np.ndarray  # integer code for the customer
-    customer_id_vocab: np.ndarray  # mapping from customer code to customer ID
-    split_date: pd.Timestamp  # the train/eval split date used to build this Sequences
+    rows: np.ndarray  # catalog row of the purchased article
+    condition: np.ndarray  # condition code of the purchase (the article's trend)
+    split: np.ndarray  # 0 = train, 1 = val, 2 = test
+    customer: np.ndarray  # customer code
+    customer_start: np.ndarray  # index of this customer's first purchase
+    history_end: np.ndarray  # one past the last purchase allowed in the history
 
     def __len__(self) -> int:
         return len(self.rows)
 
-    def customer_id_at(self, i: int) -> str:
-        return self.customer_id_vocab[self.customer_code[i]]
-
     def history_rows(self, i: int) -> np.ndarray:
         """
-        Return the article catalog row indices of the customer's purchase history
-        for the transaction at index i. The history is causal, meaning it only includes
-        purchases strictly before the transaction at index i. For eval transactions, the history
-        is frozen at the split date, so it does not include any purchases in the evaluation window
+        Catalog rows of the purchase history for purchase i: the last
+        MAX_HISTORY_LEN purchases before history_end[i] (see compute_history_ends).
         """
-        end = (
-            self.frozen_end[i]
-            if self.is_eval[i]
-            else self.customer_start[i] + self.pos[i]
-        )
-        start = max(int(self.customer_start[i]), int(end) - MAX_HISTORY_LEN)
+        end = int(self.history_end[i])
+        start = max(int(self.customer_start[i]), end - MAX_HISTORY_LEN)
         return self.rows[start:end]
 
 
-def _read_transaction_arrays(
-    data_raw: Path,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+def build_sequences(cfg: GCPConfig, catalog: Catalog) -> Sequences:
     """
-    Read transactions_train.csv and return its columns as plain numpy
-    arrays. customer_id is read as a pandas categorical column, which
-    stores it internally as (unique values, per-row integer code) --
-    exactly the split this function returns it as -- so sorting/grouping
-    downstream can work on cheap int32 codes instead of strings.
+    Read the purchases from `transactions_labeled`, sort them by
+    (customer, date) and compute each purchase's history window.
 
     Arguments:
-        data_raw: The path to the raw transaction data.
-    Returns:
-        A tuple (article_id_arr, customer_id_vocab, customer_codes, t_dat_arr):
-            article_id_arr: raw article_id (int64) per transaction.
-            customer_id_vocab: unique customer_id strings, indexed by
-                customer code (i.e. the decode table for customer_codes).
-            customer_codes: per-transaction customer code (int32), an
-                index into customer_id_vocab.
-            t_dat_arr: purchase date (datetime64) per transaction.
-    """
-    transactions = pd.read_csv(
-        data_raw / "transactions_train.csv",
-        usecols=["t_dat", "customer_id", "article_id"],
-        dtype={"article_id": "int64", "customer_id": "category"},
-        parse_dates=["t_dat"],
-        date_format="%Y-%m-%d",
-    )
-
-    article_id_arr = transactions["article_id"].to_numpy()
-    customer_id_vocab = transactions["customer_id"].cat.categories.to_numpy()
-    customer_codes = transactions["customer_id"].cat.codes.to_numpy().astype("int32")
-    t_dat_arr = transactions["t_dat"].to_numpy()
-
-    # Delete the original DataFrame to free up memory, since we only need the numpy arrays now.
-    del transactions
-    gc.collect()
-
-    return article_id_arr, customer_id_vocab, customer_codes, t_dat_arr
-
-
-def map_ids_to_rows(query_ids: np.ndarray, catalog_ids: np.ndarray) -> np.ndarray:
-    """
-    Map each id in query_ids to its position (row index) in catalog_ids,
-    via binary search.
-
-    Arguments:
-        query_ids: Ids to look up (e.g. a transaction history's article_id column).
-        catalog_ids: Reference array whose position of each id is that
-            id's row index (e.g. Catalog.article_ids).
-    Returns:
-        An int32 array the same length as query_ids: the row index in
-        catalog_ids for each id that is present, or -1 for any id not
-        found in catalog_ids.
-    """
-    sort_order = np.argsort(catalog_ids)
-    sorted_ids = catalog_ids[sort_order]
-
-    # searchsorted gives an insertion point even for ids that aren't present,
-    # so clip it into range and then confirm the id actually matches there.
-    pos_in_sorted = np.clip(
-        np.searchsorted(sorted_ids, query_ids), 0, len(sorted_ids) - 1
-    )
-    found = sorted_ids[pos_in_sorted] == query_ids
-    return np.where(found, sort_order[pos_in_sorted], -1).astype("int32")
-
-
-def _customer_positions(
-    customer_codes: np.ndarray, is_eval: np.ndarray
-) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """
-    Compute each transaction's position within its customer's purchase
-    history. Assumes transactions are already sorted by (customer, date),
-    so each customer's transactions form a contiguous block.
-
-    Arguments:
-        customer_codes: Per-transaction customer code, sorted so each
-            customer's transactions form a contiguous block.
-        is_eval: Per-transaction eval-window flag (same order).
-    Returns:
-        A tuple (customer_start, pos, frozen_end):
-            customer_start: start index of this transaction's customer's block.
-            pos: this transaction's offset within its customer's block, i.e.
-                how many of that customer's purchases precede it.
-            frozen_end: end index (exclusive) of this customer's frozen,
-                pre-split history. The same value for every one of that
-                customer's eval-window transactions, so their history
-                never grows to include other eval-window purchases.
-    """
-    seg_starts = _segment_starts(customer_codes).astype("int32")
-    seg_ends = np.append(seg_starts[1:], len(customer_codes)).astype("int32")
-    seg_id = np.repeat(np.arange(len(seg_starts), dtype="int32"), seg_ends - seg_starts)
-
-    customer_start = seg_starts[seg_id]
-    pos = np.arange(len(customer_codes), dtype="int32") - customer_start
-
-    seg_len = seg_ends - seg_starts
-    eval_count = np.add.reduceat(is_eval.astype("int32"), seg_starts)
-    n_frozen = seg_len - eval_count
-    frozen_end = customer_start + n_frozen[seg_id]
-
-    return customer_start, pos, frozen_end
-
-
-def build_sequences(data_raw: Path, catalog: Catalog) -> Sequences:
-    """
-    Build the Sequences object from the raw transaction log and the article catalog.
-    Each transaction is encoded with its corresponding article index, condition, and customer information.
-    The transactions are sorted by (customer, date) to enable history construction.
-
-    Arguments:
-        data_raw: The path to the raw transaction data.
-        catalog: The article catalog.
+        cfg: The GCP config.
+        catalog: The article catalog from load_catalog.
     Returns:
         The built Sequences object.
     """
+    purchases = _read_purchases(cfg)
+    if purchases["row"].max() >= len(catalog.article_ids):
+        raise ValueError("purchase article rows don't match the catalog; rebuild both")
 
-    article_id_arr, customer_id_vocab, customer_codes, t_dat_arr = (
-        _read_transaction_arrays(data_raw)
-    )
+    order = np.lexsort((purchases["day"], purchases["customer"]))
+    customer = purchases["customer"][order]
+    day = purchases["day"][order]
+    rows = purchases["row"][order]
+    split = purchases["split"][order].astype(np.int8)
+    del purchases, order
 
-    # Compute the split date for train/eval. Last EVAL_WINDOW_DAYS days of data are eval, the rest are train.
-    split_date = pd.Timestamp(t_dat_arr.max()) - pd.Timedelta(days=EVAL_WINDOW_DAYS - 1)
-
-    # Map article_id to catalog row index.
-    row = map_ids_to_rows(article_id_arr, catalog.article_ids)
-    del article_id_arr
-    gc.collect()
-
-    # Drop any purchases of articles not in the catalog, and print how many were dropped.
-    found = row != -1
-    n_missing = int((~found).sum())
-    if n_missing:
-        print(
-            f"build_sequences: dropping {n_missing:,} purchases of articles not in the catalog"
-        )
-        row = row[found]
-        customer_codes = customer_codes[found]
-        t_dat_arr = t_dat_arr[found]
-    del found
-    gc.collect()
-
-    # Sort the data by date and customer.
-    order = np.lexsort((t_dat_arr, customer_codes)).astype("int32")
-    customer_codes = customer_codes[order]
-    t_dat_arr = t_dat_arr[order]
-    row = row[order]
-    del order
-    gc.collect()
-
-    # Build the condition array and the is_eval boolean array, which indicates whether each transaction is in the evaluation window.
-    cond_arr = catalog.condition[row]
-    is_eval = t_dat_arr >= np.datetime64(split_date)
-
-    customer_start, pos_arr, frozen_end = _customer_positions(customer_codes, is_eval)
-
+    customer_start, history_end = compute_history_ends(customer, day, split)
     return Sequences(
-        rows=row,
-        condition=cond_arr,
-        is_eval=is_eval,
-        customer_start=customer_start.astype("int64"),
-        pos=pos_arr,
-        frozen_end=frozen_end.astype("int64"),
-        customer_code=customer_codes,
-        customer_id_vocab=customer_id_vocab,
-        split_date=split_date,
+        rows=rows,
+        condition=catalog.condition[rows],
+        split=split,
+        customer=customer,
+        customer_start=customer_start,
+        history_end=history_end,
     )
 
 
@@ -418,166 +347,137 @@ def pad_history(history_rows: np.ndarray, max_len: int = MAX_HISTORY_LEN) -> np.
 class CRDataset:
     """
     PyTorch Dataset for the Conditional Retrieval (CR) baseline. Each example consists of:
-        - history: a left-padded array of article catalog row indices representing the customer's purchase history, up to MAX_HISTORY_LEN.
-        - history_len: the actual length of the customer's purchase history (before padding).
-        - target: the article catalog row index of the purchased item (the target for retrieval).
-        - condition: the condition code of the purchased item (the explicit-interest label).
-    The dataset is split into "train" and "eval" based on the is_eval flag in the Sequences object.
+        - history: left-padded catalog rows of the customer's purchase history, up to MAX_HISTORY_LEN.
+        - history_len: the number of real purchases in the history (before padding).
+        - target: the catalog row of the purchased article.
+        - condition: the condition code of the purchase (the article's trend, or NO_TREND).
     """
 
     def __init__(self, sequences: Sequences, split: str):
-        self._torch = torch
-        if split not in ("train", "eval"):
-            raise ValueError(f"split must be 'train' or 'eval', got {split!r}")
-        want_eval = split == "eval"
-        self.indices = np.flatnonzero(sequences.is_eval == want_eval)
+        if split not in SPLITS:
+            raise ValueError(f"split must be one of {SPLITS}, got {split!r}")
+        self.indices = np.flatnonzero(sequences.split == SPLITS.index(split))
         self.sequences = sequences
 
     def __len__(self) -> int:
         return len(self.indices)
 
     def __getitem__(self, idx: int):
-        """
-        Return a single example from the dataset, consisting of:
-            - history: a left-padded array of article catalog row indices representing the customer's purchase history, up to MAX_HISTORY_LEN.
-            - history_len: the actual length of the customer's purchase history (before padding).
-            - target: the article catalog row index of the purchased item (the target for retrieval).
-            - condition: the condition code of the purchased item (the explicit-interest label).
-
-        Arguments:
-            idx: The index of the example to retrieve from the dataset.
-        """
-
-        torch = self._torch
         i = int(self.indices[idx])
         seq = self.sequences
         hist_rows = seq.history_rows(i)
-        history = pad_history(hist_rows)
-        history_len = min(len(hist_rows), MAX_HISTORY_LEN)
         return (
-            torch.from_numpy(history),
-            torch.tensor(history_len, dtype=torch.int64),
+            torch.from_numpy(pad_history(hist_rows)),
+            torch.tensor(min(len(hist_rows), MAX_HISTORY_LEN), dtype=torch.int64),
             torch.tensor(int(seq.rows[i]), dtype=torch.int64),
             torch.tensor(int(seq.condition[i]), dtype=torch.int64),
         )
 
 
-def build_and_cache(
-    data_raw: Optional[Path] = None, out_dir: Optional[Path] = None
-) -> None:
-    """
-    Build and cache the dataset. Meaning, load the raw transaction log and article catalog, encode them into integer codes,
-    and write out the processed sequences, catalog, and vocabularies to disk for later use in training and evaluation. The output files are:
+def _save_npz(cfg: GCPConfig, name: str, **arrays) -> str:
+    """Save arrays as <name>.npz in the bucket's cache folder."""
+    buffer = io.BytesIO()
+    np.savez_compressed(buffer, **arrays)
+    uri = cfg.uri("processed", CACHE_FOLDER, f"{name}.npz")
+    with cfg.open(uri, "wb") as f:
+        f.write(buffer.getvalue())
+    return uri
 
-    - sequences.npz: Contains the transaction sequences with their corresponding article indices, conditions, evaluation
-        flags, customer start indices, positions, frozen end indices, and customer codes.
-    - catalog.npz: Contains the article catalog with article IDs, conditions, and encoded features.
-    - vocabs.json: Contains the vocabularies for conditions and features, mapping integer codes back to their original string values.
+
+def _load_npz(cfg: GCPConfig, name: str) -> dict:
+    """Load all arrays of <name>.npz from the bucket's cache folder."""
+    with cfg.open(cfg.uri("processed", CACHE_FOLDER, f"{name}.npz"), "rb") as f:
+        npz = np.load(io.BytesIO(f.read()))
+        return {key: npz[key] for key in npz.files}
+
+
+def build_and_cache(cfg: GCPConfig) -> None:
+    """
+    Build the catalog and the purchase sequences from BigQuery and save them to
+    gs://<bucket>/data/processed/training/:
+
+    - catalog.npz: article ids, encoded features and conditions, one per catalog row.
+    - sequences.npz: the sorted purchases with their history windows.
+    - vocabs.json: the vocabularies, mapping integer codes back to strings.
 
     Arguments:
-        data_raw: Optional path to the directory containing the raw data.
-        out_dir: Optional path to the directory where the cached files will be stored.
+        cfg: The GCP config.
     """
+    print("Loading catalog from BigQuery...")
+    catalog = load_catalog(cfg)
+    print(f"Articles: {len(catalog.article_ids) - 1:,} (+ 1 padding row)")
+    print(f"Conditions: {catalog.condition_vocab.idx_to_value[1:]}\n")
 
-    # Basic setup for input and output directories.
-    root = project_root()
-    data_raw = data_raw or (root / "data" / "raw")
-    out_dir = out_dir or (root / "data" / "processed")
-    out_dir.mkdir(parents=True, exist_ok=True)
-
-    # Load the article catalog
-    print("Loading catalog:")
-    catalog = load_catalog(data_raw)
-    print(f"Num of articles: {len(catalog.article_ids)}")
-    print(f"Num of feature columns: {len(catalog.features)}")
-    print(f"Num of condition codes: {len(catalog.condition_vocab)} \n")
-
-    # Build the purchase sequences from the transaction log
-    print("Building purchase sequences:")
-    seq = build_sequences(data_raw, catalog)
-    n_train = int((~seq.is_eval).sum())
-    n_eval = int(seq.is_eval.sum())
+    print("Building purchase sequences from transactions_labeled...")
+    seq = build_sequences(cfg, catalog)
+    counts = {name: int((seq.split == code).sum()) for code, name in enumerate(SPLITS)}
     print(
-        f"Built {len(seq):,} purchase sequences ({n_train:,} train, {n_eval:,} eval) from transaction log"
+        f"Purchases: {len(seq):,} ({', '.join(f'{v:,} {k}' for k, v in counts.items())})"
     )
-    print(
-        f"Max history length: {MAX_HISTORY_LEN}, eval window: {EVAL_WINDOW_DAYS} days"
-    )
-    print(f"Train/eval split date: {seq.split_date}\n")
+    print(f"Max history length: {MAX_HISTORY_LEN}\n")
 
-    # Save the sequences and catalog to disk in compressed .npz format, and save the vocabularies to a JSON file.
-    np.savez_compressed(
-        out_dir / "sequences.npz",
-        rows=seq.rows,
-        condition=seq.condition,
-        is_eval=seq.is_eval,
-        customer_start=seq.customer_start,
-        pos=seq.pos,
-        frozen_end=seq.frozen_end,
-        customer_code=seq.customer_code,
-        customer_id_vocab=seq.customer_id_vocab,
-        split_date=np.datetime64(seq.split_date),
-    )
-
-    np.savez_compressed(
-        out_dir / "catalog.npz",
-        article_ids=catalog.article_ids,
-        condition=catalog.condition,
-        **{f"feat__{col}": arr for col, arr in catalog.features.items()},
-    )
-
-    vocabs = {"condition": catalog.condition_vocab.idx_to_value}
+    saved = [
+        _save_npz(
+            cfg,
+            "catalog",
+            article_ids=catalog.article_ids,
+            condition=catalog.condition,
+            **{f"feat__{col}": arr for col, arr in catalog.features.items()},
+        ),
+        _save_npz(
+            cfg,
+            "sequences",
+            rows=seq.rows,
+            condition=seq.condition,
+            split=seq.split,
+            customer=seq.customer,
+            customer_start=seq.customer_start,
+            history_end=seq.history_end,
+        ),
+    ]
+    vocabs = {CONDITION_COL: catalog.condition_vocab.idx_to_value}
     vocabs.update({col: v.idx_to_value for col, v in catalog.feature_vocabs.items()})
-    with open(out_dir / "vocabs.json", "w") as f:
+    vocabs_uri = cfg.uri("processed", CACHE_FOLDER, "vocabs.json")
+    with cfg.open(vocabs_uri, "w") as f:
         json.dump(vocabs, f, indent=1)
+    saved.append(vocabs_uri)
 
-    print(f"Wrote cache to {out_dir}/ (sequences.npz, catalog.npz, vocabs.json)")
+    print("Saved:")
+    for uri in saved:
+        print(f"  - {uri}")
 
 
-def load_cached(processed_dir: Optional[Path] = None) -> tuple[Catalog, Sequences]:
+def load_cached(cfg: GCPConfig) -> tuple[Catalog, Sequences]:
     """
-    Load a (Catalog, Sequences) pair from the cache written by
-    build_and_cache. Call build_and_cache first if the cache doesn't exist yet.
+    Load a (Catalog, Sequences) pair from the cache written by build_and_cache.
+    Run `python -m src.data` first if the cache doesn't exist yet.
 
     Arguments:
-        processed_dir: Optional path to the directory containing the cached files.
-
+        cfg: The GCP config.
     Returns:
         A tuple containing the loaded Catalog and Sequences objects.
     """
-    processed_dir = processed_dir or (project_root() / "data" / "processed")
-
-    with open(processed_dir / "vocabs.json") as f:
+    with cfg.open(cfg.uri("processed", CACHE_FOLDER, "vocabs.json"), "r") as f:
         vocabs = json.load(f)
 
-    cat_npz = np.load(processed_dir / "catalog.npz", allow_pickle=True)
-    article_ids = cat_npz["article_ids"]
+    cat = _load_npz(cfg, "catalog")
+    article_ids = cat["article_ids"]
     catalog = Catalog(
         article_ids=article_ids,
-        article_id_to_row={int(aid): i for i, aid in enumerate(article_ids)},
-        features={col: cat_npz[f"feat__{col}"] for col in ITEM_FEATURE_COLS},
+        article_id_to_row={
+            str(aid): row for row, aid in enumerate(article_ids) if row > 0
+        },
+        features={col: cat[f"feat__{col}"] for col in ITEM_FEATURE_COLS},
         feature_vocabs={
             col: Vocab.from_idx_to_value(vocabs[col]) for col in ITEM_FEATURE_COLS
         },
-        condition=cat_npz["condition"],
-        condition_vocab=Vocab.from_idx_to_value(vocabs["condition"]),
+        condition=cat["condition"],
+        condition_vocab=Vocab.from_idx_to_value(vocabs[CONDITION_COL]),
     )
 
-    seq_npz = np.load(processed_dir / "sequences.npz", allow_pickle=True)
-    sequences = Sequences(
-        rows=seq_npz["rows"],
-        condition=seq_npz["condition"],
-        is_eval=seq_npz["is_eval"],
-        customer_start=seq_npz["customer_start"],
-        pos=seq_npz["pos"],
-        frozen_end=seq_npz["frozen_end"],
-        customer_code=seq_npz["customer_code"],
-        customer_id_vocab=seq_npz["customer_id_vocab"],
-        split_date=pd.Timestamp(seq_npz["split_date"][()]),
-    )
-
+    sequences = Sequences(**_load_npz(cfg, "sequences"))
     return catalog, sequences
 
 
 if __name__ == "__main__":
-    build_and_cache()
+    build_and_cache(GCPConfig.from_yaml())

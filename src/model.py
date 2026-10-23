@@ -79,11 +79,9 @@ def gather_item_features(
 def build_condition_embedding(condition_vocab: Vocab, field_dim: int) -> FieldEmbedding:
     """
     Embedding for the user tower's condition field, kept as a separate
-    table from the item tower's feature embeddings. CONDITION_COL
-    happens to share a vocab with an item feature today,
-    but condition and "this article's own feature value" are different
-    roles, thus a shared table would stop making sense once CONDITION_COL
-    is replaced by a real trend label.
+    table from the item tower's feature embeddings. The condition (a trend,
+    or NO_TREND) and the article features are different roles, so they use
+    separate tables.
 
     Arguments:
         condition_vocab: Vocab for the condition column (Catalog.condition_vocab).
