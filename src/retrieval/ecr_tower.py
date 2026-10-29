@@ -37,14 +37,14 @@ class ExtendedConditionRetrieval(nn.Module):
             output_dim: int = 64,
     ):
         super().__init__()
-        self.dcm_encoder = dcm_encoder,
-        self.trend_embeddings = trend_embed_layer,
-        self.output_dim = output_dim,
+        self.dcm_encoder = dcm_encoder
+        self.trend_embeddings = trend_embed_layer
+        self.output_dim = output_dim
 
         self.trend_proj = nn.Linear(
             trend_embed_layer.embedding_dim, output_dim
         )
-        self.fusion_mlp == nn.Sequential(
+        self.fusion_mlp = nn.Sequential(
             nn.Linear(output_dim *2, output_dim),
             nn.ReLU(),
             nn.Linear(output_dim, output_dim)
