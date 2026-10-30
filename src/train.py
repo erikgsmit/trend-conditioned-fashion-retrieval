@@ -242,24 +242,27 @@ def pick_device() -> torch.device:
     """
     return torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
-def build_model(catalog: Catalog, cfg: TrainConfig) -> CRModel:
+def build_model(
+    catalog: Catalog, cfg: TrainConfig, model_cfg: FeatureCrossingConfig
+) -> CRModel:
     """
     Build the model that a training config describes.
 
-    The architecture comes from cfg.model_config, which every run shares; the
-    two flags pick the user tower's input fields and are the only thing that
-    differs between cr_baseline, user_only and trend_only.
+    The architecture comes from model_cfg, which every run shares; the two flags
+    pick the user tower's input fields and are the only thing that differs
+    between cr_baseline, user_only and trend_only.
 
     Arguments:
         catalog: The article catalog, from load_cached.
-        cfg: The training config.
+        cfg: The training config, for the two user-tower flags.
+        model_cfg: The feature-crossing architecture, read once in train() so
+            that the model and the checkpoint cannot disagree about it.
     Returns:
         A CRModel in its initial random state, on the CPU.
     """
-    fc_cfg = FeatureCrossingConfig.from_yaml(cfg.model_config)
     return CRModel(
         catalog,
-        fc_cfg,
+        model_cfg,
         use_history=cfg.use_history,
         use_condition=cfg.use_condition,
     )
@@ -372,6 +375,7 @@ def save_checkpoint(
     path: Path,
     model: CRModel,
     cfg: TrainConfig,
+    model_cfg: FeatureCrossingConfig,
     log_prob: torch.Tensor,
     run_name: str,
     step: int,
@@ -389,7 +393,10 @@ def save_checkpoint(
         path: File to write, e.g. checkpoints/cr_baseline.pt.
         model: The model whose weights to save.
         cfg: The training config, so that a reload knows which fields the user
-            tower was built with and which YAML describes its architecture.
+            tower was built with.
+        model_cfg: The architecture the weights belong to, stored by value so
+            you can rebuild the model from the checkpoint alone even if
+            configs/model.yaml changes afterwards.
         log_prob: The logQ handicap this run used, so that a rerun's loss stays
             comparable even if the table behind the counts is rebuilt.
         run_name: The run this checkpoint belongs to.
@@ -399,8 +406,9 @@ def save_checkpoint(
     path.parent.mkdir(parents=True, exist_ok=True)
     torch.save(
         {
-            "state_dict": model.state_dict(),
+            "state_dict": {k: v.cpu() for k, v in model.state_dict().items()},
             "config": cfg.to_dict(),
+            "model": model_cfg.to_dict(),
             "log_prob": log_prob.cpu(),
             "run_name": run_name,
             "step": step,
@@ -409,7 +417,9 @@ def save_checkpoint(
         path,
     )
 
-def upload_checkpoint(path: Path, cfg: TrainConfig, run_name: str) -> str:
+def upload_checkpoint(
+    path: Path, cfg: TrainConfig, model_cfg: FeatureCrossingConfig, run_name: str
+) -> str:
     """
     Copy the finished checkpoint to the bucket, next to a readable config.json.
 
@@ -421,6 +431,8 @@ def upload_checkpoint(path: Path, cfg: TrainConfig, run_name: str) -> str:
     Arguments:
         path: The local checkpoint, from save_checkpoint.
         cfg: The training config, written alongside as config.json.
+        model_cfg: The architecture, written into config.json alongside the
+            training settings.
         run_name: Names the folder in the bucket. Reusing a name overwrites that
             run's checkpoint.
     Returns:
@@ -433,7 +445,7 @@ def upload_checkpoint(path: Path, cfg: TrainConfig, run_name: str) -> str:
         shutil.copyfileobj(local, remote)
 
     with gcp.open(gcp.uri("models", run_name, "config.json"), "w") as f:
-        json.dump(cfg.to_dict(), f, indent=2)
+        json.dump({**cfg.to_dict(), "model": model_cfg.to_dict()}, f, indent=2)
 
     return model_uri
 
@@ -453,7 +465,8 @@ def train(cfg: TrainConfig, run_name: str) -> None:
         item_log_prob(sequences, len(catalog.article_ids))
     ).to(device)
 
-    model = build_model(catalog, cfg).to(device)
+    model_cfg = FeatureCrossingConfig.from_yaml(cfg.model_config)
+    model = build_model(catalog, cfg, model_cfg).to(device)
     optimiser = torch.optim.AdamW(
         model.parameters(), lr=cfg.lr, weight_decay=cfg.weight_decay
     )
@@ -499,7 +512,7 @@ def train(cfg: TrainConfig, run_name: str) -> None:
                 if hit > best:
                     best = hit
                     save_checkpoint(
-                        ckpt_path, model, cfg, log_prob, run_name, step, hit
+                        ckpt_path, model, cfg, model_cfg, log_prob, run_name, step, hit
                     )
                     mark = "  <- best, saved"
                 print(f"  epoch {epoch} step {step:>7,} hit@{cfg.val_k} {hit:.4f}{mark}")
@@ -513,11 +526,13 @@ def train(cfg: TrainConfig, run_name: str) -> None:
     hit = validate(model, val_loader, len(catalog.article_ids), cfg, device)
     if hit > best:
         best = hit
-        save_checkpoint(ckpt_path, model, cfg, log_prob, run_name, step, hit)
+        save_checkpoint(
+            ckpt_path, model, cfg, model_cfg, log_prob, run_name, step, hit
+        )
     print(f"finished after {step:,} steps: hit@{cfg.val_k} {hit:.4f}, best {best:.4f}")
     print(f"best checkpoint: {ckpt_path}")
     if cfg.upload_to_bucket:
-        print(f"uploaded to {upload_checkpoint(ckpt_path, cfg, run_name)}")
+        print(f"uploaded to {upload_checkpoint(ckpt_path, cfg, model_cfg, run_name)}")
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Train the CR baseline.")
