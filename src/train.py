@@ -469,7 +469,7 @@ def train(cfg: TrainConfig, run_name: str) -> None:
     val_loader = sample_val_loader(sequences, catalog, cfg)
     print(f"validating on {len(val_loader.dataset):,} purchases with a trend")
 
-    best = 0.0
+    best = -1.0
     ckpt_path = Path(cfg.out_dir) / f"{run_name}.pt"
 
     step = 0
