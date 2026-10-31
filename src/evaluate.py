@@ -3,7 +3,7 @@ Evaluation of models and baselines, as defined in docs/evaluation_protocol.md.
 
 A test case is one (customer, trend) pair where the customer bought at least
 one article with that trend in the evaluated (val or test) window. Its correct answers are
-the articles they actually did buy with that trend in that window (see evaluation_protocol.md for example).
+the articles they actually did buy with that trend in that window.
 
 Every method returns a ranking of the catalog per test case. From it we take
 the rank of every correct answer (0 = first place) and the top 100 articles,
@@ -13,6 +13,7 @@ Run from the repo root:
 
     python -m src.evaluate --split test
     python -m src.evaluate --split val --methods popularity oracle --limit 2000
+    python -m src.evaluate --split test --methods cr_baseline user_only trend_only user_only_trend_filter
 
 Results are saved to gs://<bucket>/results/<method>/<split>/.
 """
@@ -20,19 +21,33 @@ Results are saved to gs://<bucket>/results/<method>/<split>/.
 from __future__ import annotations
 
 import argparse
+import io
 from dataclasses import dataclass
 from typing import Optional
 
 import numpy as np
 import pandas as pd
+import torch
 
-from src.data import NO_TREND, SPLITS, Catalog, Sequences, load_cached
+from src.data import (
+    MAX_HISTORY_LEN,
+    NO_TREND,
+    SPLITS,
+    Catalog,
+    Sequences,
+    load_cached,
+    pad_history,
+)
+from src.fc_model import FeatureCrossingConfig
 from src.gcp import GCPConfig
 from src.metrics import bootstrap_ci, ndcg_at_k, recall_at_k, trend_adherence
+from src.model import CRModel
+from src.train import TrainConfig, build_model, encode_catalog, pick_device
 
 RECALL_KS = (12, 100, 1000)
 ADHERENCE_KS = (12, 100)
 POPULARITY_DAYS = 7  # popularity = purchases in the days right before the window
+TIE_TOLERANCE = 1e-5  # model scores closer than this count as tied
 
 
 @dataclass
@@ -312,6 +327,115 @@ def rank_random(cases: TestCases, n_articles: int, seed: int = 0) -> np.ndarray:
     return np.random.default_rng(seed).integers(0, n_articles, len(cases.answers))
 
 
+def load_trained_model(
+    cfg: GCPConfig, catalog: Catalog, run: str, device: torch.device
+) -> CRModel:
+    """
+    Rebuild a trained model from its checkpoint in gs://<bucket>/models/<run>/,
+    using the training config and architecture saved inside it.
+
+    Arguments:
+        cfg: The GCP config.
+        catalog: The catalog the model was trained with, from load_cached.
+        run: The run name, e.g. "cr_baseline".
+        device: Device to put the model on.
+    Returns:
+        The model with its trained weights, in evaluation mode.
+    """
+    with cfg.open(cfg.uri("models", run, "model.pt"), "rb") as f:
+        checkpoint = torch.load(
+            io.BytesIO(f.read()), map_location="cpu", weights_only=False
+        )
+    model = build_model(
+        catalog,
+        TrainConfig.from_dict(checkpoint["config"]),
+        FeatureCrossingConfig.from_dict(checkpoint["model"]),
+    )
+    model.load_state_dict(checkpoint["state_dict"])
+    return model.to(device).eval()
+
+
+@torch.no_grad()
+def rank_model(
+    model: CRModel,
+    cases: TestCases,
+    sequences: Sequences,
+    n_catalog: int,
+    device: torch.device,
+    trend_first: Optional[np.ndarray] = None,
+    batch_size: int = 256,
+) -> tuple[np.ndarray, np.ndarray]:
+    """
+    Ranks and top lists for a trained model: every test case's query is scored
+    against all articles, and the articles are ranked by score.
+
+    Articles with identical features get identical vectors and therefore tied
+    scores. A correct answer tied with others gets the expected rank under a
+    random tie-break (halfway through the tie), so ties neither help nor hurt.
+
+    Arguments:
+        model: The trained model, from load_trained_model.
+        cases: The test cases.
+        sequences: The purchases, for the customers' histories.
+        n_catalog: Number of catalog rows, i.e. len(catalog.article_ids).
+        device: Device to score on.
+        trend_first: The trend flags (from load_trend_flags) to move articles
+            carrying the requested trend to the front, keeping their order, for
+            the user-only + trend filter baseline. None ranks by score only.
+        batch_size: Test cases scored at once. Lower it if the GPU runs out of memory.
+    Returns:
+        (ranks, top):
+            ranks: (A,) 0-based rank of every correct answer.
+            top: (C, max(ADHERENCE_KS)) the first catalog rows of each case's ranking.
+    """
+    items = encode_catalog(model, n_catalog, device)  # row j = catalog row j + 1
+    on_trend = None
+    if trend_first is not None:
+        on_trend = torch.from_numpy(trend_first[1:]).to(device)  # (N, n_conditions)
+
+    ranks = np.empty(len(cases.answers), dtype=np.float64)
+    top = np.empty((len(cases), max(ADHERENCE_KS)), dtype=np.int64)
+    case_of_answer = np.repeat(np.arange(len(cases)), cases.n_answers())
+
+    for start in range(0, len(cases), batch_size):
+        end = min(start + batch_size, len(cases))
+        histories = [sequences.history_rows(i) for i in cases.history_index[start:end]]
+        history = torch.from_numpy(np.stack([pad_history(h) for h in histories])).to(
+            device
+        )
+        history_len = torch.tensor(
+            [min(len(h), MAX_HISTORY_LEN) for h in histories], device=device
+        )
+        condition = torch.from_numpy(cases.condition[start:end].astype(np.int64)).to(
+            device
+        )
+
+        scores = model.encode_queries(history, history_len, condition) @ items.T
+        if on_trend is not None:
+            # Dot products of unit vectors lie in [-1, 1], so +10 puts every
+            # article carrying the trend ahead of every article without it.
+            scores = scores + 10.0 * on_trend[:, condition].T.float()
+
+        a0, a1 = cases.answer_start[start], cases.answer_start[end]
+        answer_case = torch.from_numpy(case_of_answer[a0:a1] - start).to(device)
+        answer_col = torch.from_numpy(cases.answers[a0:a1].astype(np.int64) - 1).to(
+            device
+        )
+        answer_scores = scores[answer_case, answer_col].unsqueeze(1)
+        # Identical articles can differ in the last decimals depending on the
+        # batch, so scores within TIE_TOLERANCE count as tied.
+        diff = scores[answer_case] - answer_scores
+        higher = (diff > TIE_TOLERANCE).sum(dim=1)
+        tied = (diff.abs() <= TIE_TOLERANCE).sum(dim=1) - 1  # minus itself
+        ranks[a0:a1] = (higher.double() + tied.double() / 2).cpu().numpy()
+
+        top[start:end] = (
+            (scores.topk(max(ADHERENCE_KS), dim=1).indices + 1).cpu().numpy()
+        )
+
+    return ranks, top
+
+
 def score(
     cases: TestCases,
     ranks: np.ndarray,
@@ -408,11 +532,12 @@ def save_results(
     return cfg.uri("results", method, split)
 
 
+# Two baselines and two self-checks that don't require a trained model, plus the
+# four trained models that are in the bucket. The user_only_trend_filter model, which is the user_only model with a trend filter applied,
+# is not in the bucket.
 BASELINES = ("popularity", "trend_popularity")
-SELF_CHECKS = (
-    "oracle",
-    "random",
-)  # Self-checks of the evaluation itself where oracle must give perfect scores, random must give expected scores.
+SELF_CHECKS = ("oracle", "random")
+TRAINED = ("cr_baseline", "user_only", "trend_only", "user_only_trend_filter")
 
 
 def main():
@@ -423,9 +548,12 @@ def main():
         "--methods",
         nargs="+",
         default=list(BASELINES),
-        choices=list(BASELINES + SELF_CHECKS),
-        help="oracle and random are self-checks of the evaluation itself",
+        choices=list(BASELINES + SELF_CHECKS + TRAINED),
+        help="oracle and random are self-checks of the evaluation itself; "
+        "cr_baseline, user_only and trend_only load models/<name>/ from the bucket; "
+        "user_only_trend_filter uses the user_only model",
     )
+    # Limit the number of test cases for a quick run, e.g. to check that the code runs.
     parser.add_argument(
         "--limit",
         type=int,
@@ -450,8 +578,8 @@ def main():
     n_articles = len(catalog.article_ids) - 1
     carries = load_trend_flags(cfg, catalog)
     popularity = load_popularity_ranking(cfg, catalog, args.split)
+    device = pick_device()
 
-    # Evaluate every requested method.
     for method in args.methods:
         top = None
         if method == "popularity":
@@ -460,6 +588,13 @@ def main():
         elif method == "trend_popularity":
             ranks, top = rank_per_trend(
                 cases, trend_first_rankings(popularity, carries)
+            )
+        elif method in TRAINED:
+            run = "user_only" if method == "user_only_trend_filter" else method
+            model = load_trained_model(cfg, catalog, run, device)
+            trend_first = carries if method == "user_only_trend_filter" else None
+            ranks, top = rank_model(
+                model, cases, sequences, len(catalog.article_ids), device, trend_first
             )
         elif method == "oracle":
             ranks = rank_oracle(cases)
