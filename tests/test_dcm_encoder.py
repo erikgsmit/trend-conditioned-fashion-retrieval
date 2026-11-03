@@ -22,7 +22,8 @@ def dummy_setup():
         "embed_dim": embed_dim,
         "output_dim": output_dim,
         "num_interests": num_interests,
-        "encoder": encoder
+        "encoder": encoder,
+        "item_embed_layer" : item_embed_layer
     }
 """
 Tests tensor dimensionality and output vector of unit-length properties.
@@ -45,7 +46,7 @@ def test_dcm_encoder_output_shape_and_normalization(dummy_setup):
 
     history_ids = torch.randint(1, dummy_setup["vocab_size"], size=(batch_size, max_history))
     history_ids[0, :6] = 0 #user 0: history_len = 4
-    history_ids[0, :2] = 0 #user 1: history_len = 8
+    history_ids[1, :2] = 0 #user 1: history_len = 8
     history_ids[2, :9] = 0 #user 2: history_len = 1
 
     history_len = torch.tensor([4, 8, 1])
@@ -90,7 +91,18 @@ def test_dcm_encoder_zero_history_safely(dummy_setup):
     zero_user_vectors = out[1]
     expected_zeros = torch.zeros((num_interests, output_dim))
     assert torch.allclose(zero_user_vectors, expected_zeros, atol=1e-5)
+    """
+    Tests sequence masking and left-padded data
 
+    How it works:
+        1. creates two sequence inputs: sequence A with left padded with standard zeros, 
+        sequence B with left-padded with random tokens IDs in the padding position
+        2. Length indicating only the last three purchases are valid for both sequences 
+        3. Assertion 1: verifies the output of A and B are identical. 
+        This confirms that sequence positions prior to max_len - history_len are masked out 
+        and do not bleed into the cluster attention weights.
+    
+    """
 def test_dcm_encoder_left_padded_seq_masking(dummy_setup):
     encoder = dummy_setup["encoder"]
 
@@ -104,4 +116,37 @@ def test_dcm_encoder_left_padded_seq_masking(dummy_setup):
     out_b = encoder(history_b, len_b)
 
     assert torch.allclose(out_a, out_b, atol=1e-5)
+
+def test_dcm_encoder_backward_pass(dummy_setup):
+    encoder = dummy_setup["encoder"]
+
+    history_ids = torch.tensor([[0, 0, 10, 20, 30]])
+    history_len = torch.tensor([3])
+
+    out = encoder(history_ids, history_len)
+    loss = out.sum()
+    loss.backward()
+
+    assert encoder.proj.weight.grad is not None
+    assert encoder.proj.weight.grad.abs().sum() > 0
+    assert encoder.latent_clusters.grad is not None
+    assert encoder.latent_clusters.grad.abs().sum() > 0
+
+def test_dcm_encoder_explicit_padding_gradients_zero(dummy_setup):
+    encoder = dummy_setup["encoder"]
+    embed_layer = dummy_setup["item_embed_layer"]
+
+    if embed_layer.weight.grad is not None:
+        embed_layer.grad.weight.zero_()
+
+    history_ids = torch.tensor([[0,0,10,20,30]])
+    history_len = torch.tensor([3])
+
+    out = encoder(history_ids, history_len)
+    loss = out.sum()
+    loss.backward()
+
+    assert embed_layer.weight.grad is not None
+    assert torch.all(embed_layer.weight.grad[0] == 0)
+
 
