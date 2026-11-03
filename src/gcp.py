@@ -26,9 +26,15 @@ Check that the config and your credentials work:
 from __future__ import annotations
 
 import sys
+import warnings
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import IO, Optional
+
+warnings.filterwarnings("ignore", category=FutureWarning, module="google")
+warnings.filterwarnings(
+    "ignore", message="Your application has authenticated using end user credentials"
+)
 
 import yaml
 from google.cloud import bigquery, storage
