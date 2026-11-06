@@ -28,6 +28,7 @@ from src.data import NO_TREND, SPLITS, CRDataset, Catalog, Sequences, load_cache
 from src.fc_model import FeatureCrossingConfig
 from src.gcp import GCPConfig
 from src.model import CRModel
+from src.retrieval.ecr_tower import extract_max_sim_queries
 
 CONFIG_KEY = "train"
 
@@ -363,8 +364,13 @@ def validate(
         query = model.encode_queries(
             history.to(device), history_len.to(device), condition.to(device)
         )
+        if query.ndim == 3:
+            scores = torch.matmul(query, item_vectors.T).max(dim=1).values
+        else:
+            scores = query @ item_vectors.T
+        
         # The + 1 undoes leaving the padding row out of item_vectors.
-        top = (query @ item_vectors.T).topk(cfg.val_k, dim=-1).indices + 1
+        top = scores.topk(cfg.val_k, dim=-1).indices + 1
         hits += (top == target.to(device).unsqueeze(1)).any(dim=1).sum().item()
         total += len(target)
 
@@ -495,8 +501,12 @@ def train(cfg: TrainConfig, run_name: str) -> None:
             target = target.to(device)
             condition = condition.to(device)
 
-            query = model.encode_queries(history, history_len, condition)
             item = model.encode_items(target)
+            query = model.encode_queries(history, history_len, condition)
+
+            if query.ndim == 3:
+                extract_max_sim_queries(query, item)
+            
             loss = ssm_loss(query, item, target, log_prob, cfg.tau)
 
             optimiser.zero_grad()
