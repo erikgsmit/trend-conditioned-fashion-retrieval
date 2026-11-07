@@ -9,7 +9,7 @@ from src.data import PAD_IDX, Catalog
 from src.fc_model import FeatureCrossingConfig
 from src.model import ItemTower
 from src.retrieval.dcm_encoder import DCMEncoder
-from src.retrieval.ecr_tower import ExtendedConditionRetrieval, ExtendedCRConfig
+from src.retrieval.ecr_tower import ExtendedCR, ExtendedCRConfig
 
 
 class ExtendedCRModel(nn.Module):
@@ -51,7 +51,7 @@ class ExtendedCRModel(nn.Module):
             num_interests=self.num_interests,
             output_dim=self.output_dim,
         )
-        self.user_tower = ExtendedConditionRetrieval(
+        self.user_tower = ExtendedCR(
             dcm_encoder=dcm,
             trend_embed_layer=condition_embeddings,
             output_dim=self.output_dim,
