@@ -2,7 +2,7 @@ import pytest
 import torch
 import torch.nn as nn 
 from src.retrieval.ecr_tower import (
-    ExtendedConditionRetrieval, 
+    ExtendedCR,
     extract_max_sim_queries,
 )
 from src.retrieval.dcm_encoder import DCMEncoder
@@ -23,7 +23,7 @@ def tower_setup():
         num_interests=num_interests, 
         output_dim=output_dim
     )
-    tower = ExtendedConditionRetrieval(
+    tower = ExtendedCR(
         dcm_encoder=dcm_encoder,
         trend_embed_layer=trend_embed_layer,
         output_dim=output_dim
@@ -62,8 +62,8 @@ def test_tower_forward_shape_and_normalization(tower_setup):
     expected_norms = torch.ones((batch_size, num_interests))
     assert torch.allclose(norms, expected_norms, atol=1e-5)
 
-def test_tower_zero_history_cold_start_safely(tower_setup):
-    """Verifies zero history yields clean zero vectors."""
+def test_tower_zero_history_uses_trend_only_query(tower_setup):
+    """Empty histories keep a trainable trend signal in every head."""
     tower = tower_setup["tower"]
     num_interests = tower_setup["num_interests"]
     output_dim = tower_setup["output_dim"]
@@ -78,10 +78,28 @@ def test_tower_zero_history_cold_start_safely(tower_setup):
 
     queries =  tower(history_ids, history_len, trend_ids)
 
-    assert not torch.isnan(queries).any()
-    zero_user_queries = queries[1]
-    expected_zeros = torch.zeros((num_interests, output_dim))
-    assert torch.allclose(zero_user_queries, expected_zeros, atol=1e-5)
+    assert torch.isfinite(queries).all()
+    cold_queries = queries[1]
+    assert cold_queries.shape == (num_interests, output_dim)
+    assert torch.allclose(cold_queries.norm(dim=-1), torch.ones(num_interests), atol=1e-5)
+    assert torch.allclose(cold_queries, cold_queries[:1].expand_as(cold_queries))
+
+    # Ignore all history positions when history_len is zero, even if IDs are
+    # present, and change the query when the requested trend changes.
+    empty_len = torch.zeros(1, dtype=torch.long)
+    ignored_history = torch.full_like(history_ids[1:2], 9)
+    same_trend = tower(ignored_history, empty_len, torch.tensor([1]))
+    other_trend = tower(ignored_history, empty_len, torch.tensor([2]))
+    assert torch.allclose(same_trend[0], cold_queries, atol=1e-5)
+    assert not torch.allclose(other_trend[0], cold_queries)
+
+
+def test_tower_rejects_incompatible_dcm_dimension(tower_setup):
+    tower = tower_setup["tower"]
+    with pytest.raises(ValueError, match="same output_dim"):
+        ExtendedCR(
+            tower.dcm_encoder, tower.trend_embeddings, output_dim=7
+        )
 
 def test_extract_max_sim_queries_argmax_routing():
     """Verifies Max-Sim argmax query selection logic."""
