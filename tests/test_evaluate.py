@@ -1,0 +1,128 @@
+"""Model ranking and training validation integration with known catalog vectors."""
+
+import numpy as np
+import torch
+from torch.utils.data import DataLoader
+
+from src.data import Sequences, compute_history_ends
+from src.evaluate import TIE_TOLERANCE, TestCases as Cases, rank_model
+from src.train import TrainConfig, validate
+
+
+class FixedModel(torch.nn.Module):
+    """A deterministic tower pair with different candidate-winning heads."""
+
+    def __init__(self, multi_vector=True):
+        super().__init__()
+        self.register_buffer("items", torch.tensor([
+            [10.0, 10.0],  # attractive padding vector must never be retrieved
+            [1.0, 0.0], [0.0, 1.0], [-1.0, 0.0], [0.0, -1.0],
+            [0.6, 0.8], [-0.8, 0.6],
+        ]))
+        queries = torch.tensor([
+            [[0.0, 0.0], [0.0, 0.0]],
+            [[1.0, 0.0], [0.0, 1.0]],
+            [[-1.0, 0.0], [0.0, -1.0]],
+        ])
+        self.register_buffer("queries", queries if multi_vector else queries[:, 0])
+
+    def encode_queries(self, history, history_len, condition):
+        return self.queries[condition]
+
+    def encode_items(self, rows):
+        assert (rows > 0).all()
+        return self.items[rows]
+
+
+def _cases_and_sequences():
+    customer = np.array([0, 0, 0, 0, 1, 1], dtype=np.int32)
+    split = np.array([0, 1, 2, 2, 0, 2], dtype=np.int8)
+    starts, ends = compute_history_ends(customer, np.array([1, 30, 50, 50, 1, 50]), split)
+    sequences = Sequences(
+        rows=np.array([1, 2, 4, 5, 2, 6], dtype=np.int32),
+        condition=np.array([1, 1, 1, 1, 2, 2], dtype=np.int32),
+        split=split, customer=customer, customer_start=starts, history_end=ends,
+    )
+    cases = Cases(
+        split="test", customer=np.array([0, 1]), condition=np.array([1, 2]),
+        history_index=np.array([2, 5]), answer_start=np.array([0, 2, 3]),
+        answers=np.array([1, 3, 6]),
+    )
+    return cases, sequences
+
+
+def test_multi_vector_ranks_and_top_lists():
+    model = FixedModel().eval()
+    cases, sequences = _cases_and_sequences()
+    ranks, top = rank_model(
+        model, cases, sequences, 7, torch.device("cpu"),
+        batch_size=1, catalog_chunk_size=2,
+    )
+    # Articles 1 and 2 tie for first; articles 3 and 4 tie for fifth.
+    assert ranks.tolist() == [0.5, 4.5, 2.0]
+    assert top.tolist() == [[1, 2, 5, 6, 3, 4], [3, 4, 6, 1, 2, 5]]
+
+
+def test_single_vector_ranks_and_top_lists():
+    model = FixedModel(multi_vector=False).eval()
+    cases, sequences = _cases_and_sequences()
+    ranks, top = rank_model(model, cases, sequences, 7, torch.device("cpu"))
+    assert ranks.tolist() == [0.0, 5.0, 1.0]
+    assert top.tolist() == [[1, 5, 2, 4, 6, 3], [3, 6, 2, 4, 5, 1]]
+
+
+def test_trend_filter_moves_matching_articles_first():
+    model = FixedModel().eval()
+    cases, sequences = _cases_and_sequences()
+    carries = np.zeros((7, 3), dtype=bool)
+    carries[[3, 4], 1] = True
+    carries[5, 2] = True
+    ranks, top = rank_model(
+        model, cases, sequences, 7, torch.device("cpu"),
+        trend_first=carries, catalog_chunk_size=2,
+    )
+    assert ranks.tolist() == [2.5, 0.5, 3.0]
+    assert top.tolist() == [[3, 4, 1, 2, 5, 6], [5, 3, 4, 6, 1, 2]]
+
+
+def test_top_lists_do_not_depend_on_known_answers():
+    model = FixedModel().eval()
+    cases, sequences = _cases_and_sequences()
+    _, original = rank_model(model, cases, sequences, 7, torch.device("cpu"))
+    cases.answers = np.array([2, 5, 4])
+    _, updated = rank_model(model, cases, sequences, 7, torch.device("cpu"))
+    np.testing.assert_array_equal(original, updated)
+
+
+def test_near_ties_retain_expected_rank_across_catalog_chunks():
+    model = FixedModel(multi_vector=False).eval()
+    model.items[2] = torch.tensor([1.0 - TIE_TOLERANCE / 2, 0.0])
+    cases, sequences = _cases_and_sequences()
+    for chunk_size in (1, 4, 100):
+        ranks, _ = rank_model(
+            model, cases, sequences, 7, torch.device("cpu"), catalog_chunk_size=chunk_size
+        )
+        assert ranks[0] == 0.5
+
+
+def test_validation_uses_all_heads_and_restores_model_mode():
+    model = FixedModel().train()
+    dataset = [
+        {
+            "history_ids": torch.zeros(3, dtype=torch.long),
+            "history_len": torch.tensor(0),
+            "target_article_id": torch.tensor(target),
+            "trend_id": torch.tensor(condition),
+        }
+        for target, condition in [(2, 1), (6, 2)]
+    ]
+    loader = DataLoader(dataset, batch_size=2)
+    cfg = TrainConfig(val_k=2)
+    # Article 2 needs head 1; article 6 lies outside the top 2.
+    assert validate(model, loader, 7, cfg, torch.device("cpu")) == 0.5
+    assert model.training
+
+    model.eval()
+    cfg.val_k = 1000  # small catalogs return every real article once
+    assert validate(model, loader, 7, cfg, torch.device("cpu")) == 1.0
+    assert not model.training
