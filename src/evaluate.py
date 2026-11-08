@@ -14,6 +14,7 @@ Run from the repo root:
     python -m src.evaluate --split test
     python -m src.evaluate --split val --methods popularity oracle --limit 2000
     python -m src.evaluate --split test --methods cr_baseline user_only trend_only user_only_trend_filter
+    python -m src.evaluate --split test --methods extended_cr --catalog-chunk-size 4096
 
 Results are saved to gs://<bucket>/results/<method>/<split>/.
 """
@@ -40,7 +41,12 @@ from src.data import (
 )
 from src.gcp import GCPConfig
 from src.metrics import bootstrap_ci, ndcg_at_k, recall_at_k, trend_adherence
-from src.model import CRModel
+from src.retrieval.scoring import (
+    DEFAULT_CATALOG_CHUNK_SIZE,
+    iter_catalog_scores,
+    merge_topk,
+    score_pairs,
+)
 from src.train import RetrievalModel, encode_catalog, load_checkpoint, pick_device
 
 RECALL_KS = (12, 100, 1000)
@@ -347,17 +353,19 @@ def load_trained_model(
 
 @torch.no_grad()
 def rank_model(
-    model: CRModel,
+    model: RetrievalModel,
     cases: TestCases,
     sequences: Sequences,
     n_catalog: int,
     device: torch.device,
     trend_first: Optional[np.ndarray] = None,
     batch_size: int = 256,
+    catalog_chunk_size: int = DEFAULT_CATALOG_CHUNK_SIZE,
 ) -> tuple[np.ndarray, np.ndarray]:
     """
     Ranks and top lists for a trained model: every test case's query is scored
-    against all articles, and the articles are ranked by score.
+    against all articles, and the articles are ranked by score. For multiple
+    query vectors, each article uses its maximum dot product across heads.
 
     Articles with identical features get identical vectors and therefore tied
     scores. A correct answer tied with others gets the expected rank under a
@@ -373,18 +381,24 @@ def rank_model(
             carrying the requested trend to the front, keeping their order, for
             the user-only + trend filter baseline. None ranks by score only.
         batch_size: Test cases scored at once. Lower it if the GPU runs out of memory.
+        catalog_chunk_size: Articles scored at once. Bounds score and rank
+            comparison memory without changing the full-catalog ranking.
     Returns:
         (ranks, top):
             ranks: (A,) 0-based rank of every correct answer.
-            top: (C, max(ADHERENCE_KS)) the first catalog rows of each case's ranking.
+            top: (C, min(N, max(ADHERENCE_KS))) the first catalog rows of each
+                case's ranking. Exact ties use lower catalog row first.
     """
+    if batch_size < 1 or catalog_chunk_size < 1:
+        raise ValueError("batch_size and catalog_chunk_size must be positive")
     items = encode_catalog(model, n_catalog, device)  # row j = catalog row j + 1
     on_trend = None
     if trend_first is not None:
         on_trend = torch.from_numpy(trend_first[1:]).to(device)  # (N, n_conditions)
 
     ranks = np.empty(len(cases.answers), dtype=np.float64)
-    top = np.empty((len(cases), max(ADHERENCE_KS)), dtype=np.int64)
+    top_k = min(len(items), max(ADHERENCE_KS))
+    top = np.empty((len(cases), top_k), dtype=np.int64)
     case_of_answer = np.repeat(np.arange(len(cases)), cases.n_answers())
 
     for start in range(0, len(cases), batch_size):
@@ -400,28 +414,34 @@ def rank_model(
             device
         )
 
-        scores = model.encode_queries(history, history_len, condition) @ items.T
-        if on_trend is not None:
-            # Dot products of unit vectors lie in [-1, 1], so +10 puts every
-            # article carrying the trend ahead of every article without it.
-            scores = scores + 10.0 * on_trend[:, condition].T.float()
-
+        queries = model.encode_queries(history, history_len, condition)
         a0, a1 = cases.answer_start[start], cases.answer_start[end]
         answer_case = torch.from_numpy(case_of_answer[a0:a1] - start).to(device)
         answer_col = torch.from_numpy(cases.answers[a0:a1].astype(np.int64) - 1).to(
             device
         )
-        answer_scores = scores[answer_case, answer_col].unsqueeze(1)
-        # Identical articles can differ in the last decimals depending on the
-        # batch, so scores within TIE_TOLERANCE count as tied.
-        diff = scores[answer_case] - answer_scores
-        higher = (diff > TIE_TOLERANCE).sum(dim=1)
-        tied = (diff.abs() <= TIE_TOLERANCE).sum(dim=1) - 1  # minus itself
-        ranks[a0:a1] = (higher.double() + tied.double() / 2).cpu().numpy()
+        answer_scores = score_pairs(queries[answer_case], items[answer_col])
+        if on_trend is not None:
+            answer_scores += 10.0 * on_trend[answer_col, condition[answer_case]].float()
 
-        top[start:end] = (
-            (scores.topk(max(ADHERENCE_KS), dim=1).indices + 1).cpu().numpy()
-        )
+        higher = torch.zeros(len(answer_col), dtype=torch.long, device=device)
+        tied = torch.zeros_like(higher)
+        best = None
+        for offset, scores in iter_catalog_scores(queries, items, catalog_chunk_size):
+            if on_trend is not None:
+                # Unit-vector dot products lie in [-1, 1]; +10 puts articles
+                # carrying the requested trend ahead of all other articles.
+                scores += 10.0 * on_trend[offset : offset + scores.size(1), condition].T.float()
+            best = merge_topk(best, scores, offset + 1, top_k)
+
+            # Compute answer ranks over every chunk, retaining the original
+            # expected-rank treatment of ties. Answers do not affect top-k.
+            diff = scores[answer_case] - answer_scores.unsqueeze(1)
+            higher += (diff > TIE_TOLERANCE).sum(dim=1)
+            tied += (diff.abs() <= TIE_TOLERANCE).sum(dim=1)
+
+        ranks[a0:a1] = (higher.double() + (tied.double() - 1) / 2).cpu().numpy()
+        top[start:end] = best[1].cpu().numpy()
 
     return ranks, top
 
@@ -522,12 +542,11 @@ def save_results(
     return cfg.uri("results", method, split)
 
 
-# Two baselines and two self-checks that don't require a trained model, plus the
-# four trained models that are in the bucket. The user_only_trend_filter model, which is the user_only model with a trend filter applied,
-# is not in the bucket.
+# Baselines and self-checks need no checkpoint. Trained methods load the run
+# with the same name; user_only_trend_filter reuses the user_only checkpoint.
 BASELINES = ("popularity", "trend_popularity")
 SELF_CHECKS = ("oracle", "random")
-TRAINED = ("cr_baseline", "user_only", "trend_only", "user_only_trend_filter")
+TRAINED = ("cr_baseline", "user_only", "trend_only", "user_only_trend_filter", "extended_cr")
 
 
 def main():
@@ -540,7 +559,7 @@ def main():
         default=list(BASELINES),
         choices=list(BASELINES + SELF_CHECKS + TRAINED),
         help="oracle and random are self-checks of the evaluation itself; "
-        "cr_baseline, user_only and trend_only load models/<name>/ from the bucket; "
+        "cr_baseline, user_only, trend_only and extended_cr load models/<name>/ from the bucket; "
         "user_only_trend_filter uses the user_only model",
     )
     # Limit the number of test cases for a quick run, e.g. to check that the code runs.
@@ -551,10 +570,17 @@ def main():
         help="evaluate a random sample of this many test cases (for quick runs)",
     )
     parser.add_argument("--bootstrap", type=int, default=1000, help="bootstrap samples")
+    parser.add_argument("--batch-size", type=int, default=256, help="model query batch size")
+    parser.add_argument(
+        "--catalog-chunk-size", type=int, default=DEFAULT_CATALOG_CHUNK_SIZE,
+        help="articles scored per chunk for trained methods",
+    )
     parser.add_argument(
         "--no-save", action="store_true", help="print only, save nothing"
     )
     args = parser.parse_args()
+    if args.batch_size < 1 or args.catalog_chunk_size < 1:
+        parser.error("--batch-size and --catalog-chunk-size must be positive")
 
     # Load the cached data and build the test cases.
     cfg = GCPConfig.from_yaml()
@@ -584,7 +610,8 @@ def main():
             model = load_trained_model(cfg, catalog, run, device)
             trend_first = carries if method == "user_only_trend_filter" else None
             ranks, top = rank_model(
-                model, cases, sequences, len(catalog.article_ids), device, trend_first
+                model, cases, sequences, len(catalog.article_ids), device, trend_first,
+                batch_size=args.batch_size, catalog_chunk_size=args.catalog_chunk_size,
             )
         elif method == "oracle":
             ranks = rank_oracle(cases)
