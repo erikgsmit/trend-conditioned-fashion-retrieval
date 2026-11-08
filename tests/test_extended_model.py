@@ -19,6 +19,7 @@ from src.data import (
 from src.fc_model import FeatureCrossingConfig
 from src.retrieval.ecr_model import ExtendedCRModel
 from src.retrieval.ecr_tower import ExtendedCRConfig, extract_max_sim_queries
+from src.retrieval.scoring import topk_catalog
 
 
 @pytest.fixture
@@ -145,6 +146,25 @@ def test_queries_depend_on_history_and_trend_but_not_padding(catalog):
     assert not torch.allclose(
         original[0], model.encode_queries(changed_history, lengths, conditions)[0]
     )
+
+
+def test_catalog_retrieval_for_warm_and_cold_requests(catalog):
+    model = _model(catalog).eval()
+    with torch.no_grad():
+        # The shared batch includes a customer with an empty history.
+        queries = model.encode_queries(*_batch(catalog))
+        items = model.encode_items(torch.arange(1, len(catalog.article_ids)))
+        scores, rows = topk_catalog(queries, items, k=12, chunk_size=7)
+        dense = (queries @ items.T).amax(dim=1)
+
+    assert rows.shape == (3, 12)
+    assert (rows > PAD_IDX).all()
+    assert all(len(row.unique()) == 12 for row in rows)
+    torch.testing.assert_close(scores, dense.topk(12, dim=1).values)
+    torch.testing.assert_close(scores, dense.gather(1, rows - 1))
+    # A cold-start request still has useful scores from its requested trend.
+    assert torch.isfinite(scores[2]).all()
+    assert scores[2].abs().sum() > 0
 
 
 def test_retrieval_loss_reaches_both_towers_and_preserves_padding(catalog):
