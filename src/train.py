@@ -22,7 +22,7 @@ import json
 import shutil
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Optional, Union
+from typing import BinaryIO, Optional, Union
 
 import numpy as np
 import torch
@@ -57,7 +57,7 @@ class TrainConfig:
         model_type: "cr" for the baseline, "extended_cr" for DCM and trend fusion.
         model_config: Path to the YAML holding the feature-crossing architecture.
         extended_model_config: Path to the extended query-tower architecture;
-            only read for extended_cr.
+            only read for extended_cr, and saved by value in checkpoints.
         use_history: Give the user tower the purchase-history field.
         use_condition: Give the user tower the trend field. Turning one of these
             off gives the user_only / trend_only variants of the comparison.
@@ -288,6 +288,7 @@ def build_model(
     catalog: Catalog,
     cfg: TrainConfig,
     model_cfg: FeatureCrossingConfig,
+    extended_cfg: Optional[ExtendedCRConfig] = None,
 ) -> RetrievalModel:
     """
     Build the model that a training config describes.
@@ -296,8 +297,8 @@ def build_model(
     pick the user tower's input fields and are the only thing that differs
     between cr_baseline, user_only and trend_only.
 
-    An extended run uses model_cfg for the item tower and reads the DCM and
-    trend-conditioned query settings from cfg.extended_model_config.
+    An extended run uses model_cfg for the item tower and extended_cfg for
+    the DCM and trend-conditioned query tower.
 
     Arguments:
         catalog: The article catalog, from load_cached.
@@ -305,12 +306,15 @@ def build_model(
             model_type selects the baseline or the extended model.
         model_cfg: The feature-crossing architecture, read once in train() so
             that the model and the checkpoint cannot disagree about it.
+        extended_cfg: Query architecture read once by train(), or restored
+            from a checkpoint. If omitted for a new extended run, read its YAML.
     Returns:
         A CRModel in its initial random state, on the CPU.
         An extended run returns an ExtendedCRModel instead.
     """
     if cfg.model_type == "extended_cr":
-        extended_cfg = ExtendedCRConfig.from_yaml(cfg.extended_model_config)
+        if extended_cfg is None:
+            extended_cfg = ExtendedCRConfig.from_yaml(cfg.extended_model_config)
         return ExtendedCRModel(catalog, model_cfg, extended_cfg)
     return CRModel(
         catalog,
@@ -486,6 +490,7 @@ def save_checkpoint(
     run_name: str,
     step: int,
     hit: float,
+    extended_cfg: Optional[ExtendedCRConfig] = None,
 ) -> None:
     """
     Write the weights, and everything needed to rebuild the model around them,
@@ -508,13 +513,17 @@ def save_checkpoint(
         run_name: The run this checkpoint belongs to.
         step: The step it was measured at.
         hit: The validation score that made it the best one so far.
+        extended_cfg: The extended query architecture used to build the model.
     """
+    if cfg.model_type == "extended_cr" and extended_cfg is None:
+        raise ValueError("extended_cr checkpoints require the query architecture")
     path.parent.mkdir(parents=True, exist_ok=True)
     torch.save(
         {
             "state_dict": {k: v.cpu() for k, v in model.state_dict().items()},
             "config": cfg.to_dict(),
             "model": model_cfg.to_dict(),
+            "extended_cr": extended_cfg.to_dict() if extended_cfg is not None else None,
             "log_prob": log_prob.cpu(),
             "run_name": run_name,
             "step": step,
@@ -524,8 +533,44 @@ def save_checkpoint(
     )
 
 
+def load_checkpoint(
+    source: Union[str, Path, BinaryIO],
+    catalog: Catalog,
+    device: Union[str, torch.device] = "cpu",
+) -> RetrievalModel:
+    """
+    Rebuild a trained model from the architecture and weights in its checkpoint.
+
+    The same catalog and vocabularies used during training must be supplied.
+    No architecture YAML or cloud access is needed. Baseline checkpoints made
+    before model_type was added default to CRModel.
+
+    Arguments:
+        source: The local checkpoint path or an open binary file object.
+        catalog: The catalog the model was trained with, from load_cached.
+        device: Device to put the model on. Defaults to the CPU.
+    Returns:
+        The model with its trained weights, in evaluation mode.
+    """
+    checkpoint = torch.load(source, map_location="cpu", weights_only=True)
+    cfg = TrainConfig.from_dict(checkpoint["config"])
+    model_cfg = FeatureCrossingConfig.from_dict(checkpoint["model"])
+    extended_cfg = None
+    if cfg.model_type == "extended_cr":
+        if checkpoint.get("extended_cr") is None:
+            raise ValueError("extended_cr checkpoint is missing its query architecture")
+        extended_cfg = ExtendedCRConfig.from_dict(checkpoint["extended_cr"])
+    model = build_model(catalog, cfg, model_cfg, extended_cfg)
+    model.load_state_dict(checkpoint["state_dict"])
+    return model.to(device).eval()
+
+
 def upload_checkpoint(
-    path: Path, cfg: TrainConfig, model_cfg: FeatureCrossingConfig, run_name: str
+    path: Path,
+    cfg: TrainConfig,
+    model_cfg: FeatureCrossingConfig,
+    run_name: str,
+    extended_cfg: Optional[ExtendedCRConfig] = None,
 ) -> str:
     """
     Copy the finished checkpoint to the bucket, next to a readable config.json.
@@ -542,9 +587,12 @@ def upload_checkpoint(
             training settings.
         run_name: Names the folder in the bucket. Reusing a name overwrites that
             run's checkpoint.
+        extended_cfg: Query architecture saved alongside extended model runs.
     Returns:
         The gs:// URI of the uploaded checkpoint.
     """
+    if cfg.model_type == "extended_cr" and extended_cfg is None:
+        raise ValueError("extended_cr uploads require the query architecture")
     gcp = GCPConfig.from_yaml()
     model_uri = gcp.uri("models", run_name, "model.pt")
 
@@ -552,7 +600,15 @@ def upload_checkpoint(
         shutil.copyfileobj(local, remote)
 
     with gcp.open(gcp.uri("models", run_name, "config.json"), "w") as f:
-        json.dump({**cfg.to_dict(), "model": model_cfg.to_dict()}, f, indent=2)
+        json.dump(
+            {
+                **cfg.to_dict(),
+                "model": model_cfg.to_dict(),
+                "extended_cr": extended_cfg.to_dict() if extended_cfg is not None else None,
+            },
+            f,
+            indent=2,
+        )
 
     return model_uri
 
@@ -581,7 +637,12 @@ def train(cfg: TrainConfig, run_name: str) -> None:
     ).to(device)
 
     model_cfg = FeatureCrossingConfig.from_yaml(cfg.model_config)
-    model = build_model(catalog, cfg, model_cfg).to(device)
+    extended_cfg = (
+        ExtendedCRConfig.from_yaml(cfg.extended_model_config)
+        if cfg.model_type == "extended_cr"
+        else None
+    )
+    model = build_model(catalog, cfg, model_cfg, extended_cfg).to(device)
     optimiser = torch.optim.AdamW(
         model.parameters(), lr=cfg.lr, weight_decay=cfg.weight_decay
     )
@@ -630,7 +691,8 @@ def train(cfg: TrainConfig, run_name: str) -> None:
                 if hit > best:
                     best = hit
                     save_checkpoint(
-                        ckpt_path, model, cfg, model_cfg, log_prob, run_name, step, hit
+                        ckpt_path, model, cfg, model_cfg, log_prob, run_name, step, hit,
+                        extended_cfg=extended_cfg,
                     )
                     mark = "  <- best, saved"
                 print(f"  epoch {epoch} step {step:>7,} hit@{cfg.val_k} {hit:.4f}{mark}")
@@ -645,12 +707,14 @@ def train(cfg: TrainConfig, run_name: str) -> None:
     if hit > best:
         best = hit
         save_checkpoint(
-            ckpt_path, model, cfg, model_cfg, log_prob, run_name, step, hit
+            ckpt_path, model, cfg, model_cfg, log_prob, run_name, step, hit,
+            extended_cfg=extended_cfg,
         )
     print(f"finished after {step:,} steps: hit@{cfg.val_k} {hit:.4f}, best {best:.4f}")
     print(f"best checkpoint: {ckpt_path}")
     if cfg.upload_to_bucket:
-        print(f"uploaded to {upload_checkpoint(ckpt_path, cfg, model_cfg, run_name)}")
+        uri = upload_checkpoint(ckpt_path, cfg, model_cfg, run_name, extended_cfg)
+        print(f"uploaded to {uri}")
 
 
 def main() -> None:

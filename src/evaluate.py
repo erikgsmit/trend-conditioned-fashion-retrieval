@@ -38,11 +38,10 @@ from src.data import (
     load_cached,
     pad_history,
 )
-from src.fc_model import FeatureCrossingConfig
 from src.gcp import GCPConfig
 from src.metrics import bootstrap_ci, ndcg_at_k, recall_at_k, trend_adherence
 from src.model import CRModel
-from src.train import TrainConfig, build_model, encode_catalog, pick_device
+from src.train import RetrievalModel, encode_catalog, load_checkpoint, pick_device
 
 RECALL_KS = (12, 100, 1000)
 ADHERENCE_KS = (12, 100)
@@ -329,7 +328,7 @@ def rank_random(cases: TestCases, n_articles: int, seed: int = 0) -> np.ndarray:
 
 def load_trained_model(
     cfg: GCPConfig, catalog: Catalog, run: str, device: torch.device
-) -> CRModel:
+) -> RetrievalModel:
     """
     Rebuild a trained model from its checkpoint in gs://<bucket>/models/<run>/,
     using the training config and architecture saved inside it.
@@ -343,16 +342,7 @@ def load_trained_model(
         The model with its trained weights, in evaluation mode.
     """
     with cfg.open(cfg.uri("models", run, "model.pt"), "rb") as f:
-        checkpoint = torch.load(
-            io.BytesIO(f.read()), map_location="cpu", weights_only=False
-        )
-    model = build_model(
-        catalog,
-        TrainConfig.from_dict(checkpoint["config"]),
-        FeatureCrossingConfig.from_dict(checkpoint["model"]),
-    )
-    model.load_state_dict(checkpoint["state_dict"])
-    return model.to(device).eval()
+        return load_checkpoint(io.BytesIO(f.read()), catalog, device)
 
 
 @torch.no_grad()
