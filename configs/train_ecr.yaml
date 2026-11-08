@@ -1,0 +1,40 @@
+# Training config for the extended CR model.
+# Load with:
+#   TrainConfig.from_yaml("configs/train_ecr.yaml")
+
+train:
+  # Which model to build. The item tower uses configs/model.yaml, and the
+  # DCM and trend-conditioned query tower use configs/ecr_model.yaml.
+  model_type: extended_cr
+  model_config: configs/model.yaml
+  extended_model_config: configs/ecr_model.yaml
+  use_history: true
+  use_condition: true
+
+  # --- the loss ----------------------------------------------------------
+  # Use the same temperature and logQ correction as the CR baseline.
+  tau: 0.05
+
+  # --- the optimiser -----------------------------------------------------
+  batch_size: 1024 # also the number of in-batch negatives per example
+  lr: 0.001
+  weight_decay: 0.01
+  grad_clip: 1.0
+
+  # --- how long ----------------------------------------------------------
+  epochs: 2
+  max_steps: null # a small number gives a short run
+
+  # --- logging and validation -------------------------------------------
+  log_every: 50
+  val_every_steps: 2000
+  val_sample: 5000
+  val_k: 12
+
+  # --- reproducibility ---------------------------------------------------
+  seed: 0
+  num_workers: 0
+
+  # --- where the checkpoint goes -----------------------------------------
+  out_dir: checkpoints
+  upload_to_bucket: true # turn off for a short check that should stay local
