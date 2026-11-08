@@ -6,6 +6,9 @@
 # and only flips use_history / use_condition.
 
 train:
+  # Select the baseline or the extended model.
+  model_type: cr
+
   # Which model to build. The feature-crossing architecture itself lives in
   # configs/model.yaml; these two flags pick the user tower's inputs.
   model_config: configs/model.yaml
