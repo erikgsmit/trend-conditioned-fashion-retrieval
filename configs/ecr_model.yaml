@@ -1,0 +1,11 @@
+# Extended query-tower architecture config.
+# Load with:
+#   ExtendedCRConfig.from_yaml("configs/ecr_model.yaml")
+
+extended_cr:
+  # Number of interest vectors learned from the purchase history.
+  num_interests: 4 # set to 1 for a single-head version
+  # Width of the article-ID embedding table used by the DCM.
+  history_embed_dim: 64
+  # Width of the separate condition embedding table.
+  trend_embed_dim: 64
