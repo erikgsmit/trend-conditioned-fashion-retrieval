@@ -7,8 +7,8 @@ Run
     `python -m src.data`
 once to build the cache in the bucket (gs://<bucket>/data/processed/training/), then call
     `load_cached(cfg)`
-to get a (Catalog, Sequences) pair and wrap it in `CRDataset(sequences, split)` with
-split "train", "val" or "test".
+to get a (Catalog, Sequences) pair and wrap it in `CRDataset(sequences, split)` or 
+`DCMDataset(sequences, split)` with split "train", "val" or "test".
 
 """
 
@@ -372,6 +372,47 @@ class CRDataset:
             torch.tensor(int(seq.rows[i]), dtype=torch.int64),
             torch.tensor(int(seq.condition[i]), dtype=torch.int64),
         )
+
+
+class DCMDataset(CRDataset):
+    """
+    PyTorch Dataset for the Differentiable Clustering Module (DCM), adapting
+    CRDataset. Each example is a dictionary of torch.int64 tensors containing:
+        - history_ids: left-padded catalog rows of the customer's purchase history, up to MAX_HISTORY_LEN.
+        - history_len: the number of real purchases in the history (before padding).
+        - trend_id: the shared condition code of the purchase (the article's trend, or NO_TREND).
+        - target_article_id: the shared catalog row of the purchased article.
+
+    Histories keep the latest MAX_HISTORY_LEN (50) eligible purchases and use PAD_IDX (0) for padding. 
+    Training excludes same-day and later purchases; validation uses training purchases; testing uses training 
+    and validation purchases. Empty histories have all-zero history_ids and history_len 0.
+    Shared article and trend IDs, including NO_TREND purchases, are preserved.
+
+    Default DataLoader collation produces history_ids of shape (B, MAX_HISTORY_LEN) and history_len, 
+    trend_id and target_article_id of shape (B,). Pass history_ids and history_len to DCMEncoder.
+
+    Arguments:
+        sequences: The shared purchase sequences from load_cached(cfg).
+        split: The split to select: "train", "val" or "test".
+    """
+
+    def __getitem__(self, idx: int) -> dict[str, torch.Tensor]:
+        """
+        Return one shared purchase example as a dictionary for DCM consumers.
+
+        Arguments:
+            idx: The example's index within the selected split.
+        Returns:
+            A dictionary of torch.int64 tensors containing history_ids,
+            history_len, trend_id and target_article_id.
+        """
+        history, history_len, target, condition = super().__getitem__(idx)
+        return {
+            "history_ids": history,
+            "history_len": history_len,
+            "trend_id": condition,
+            "target_article_id": target,
+        }
 
 
 def _save_npz(cfg: GCPConfig, name: str, **arrays) -> str:
