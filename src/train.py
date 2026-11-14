@@ -8,6 +8,11 @@ Run from the repo root:
 
 which trains one model and saves the best checkpoint to
 gs://<bucket>/models/<run_name>/.
+
+The extended model uses the same loop, selecting one interest vector per
+positive item before computing the loss. Run it with:
+
+    python -m src.train --config configs/train_ecr.yaml --run extended_cr
 """
 
 from __future__ import annotations
@@ -17,20 +22,31 @@ import json
 import shutil
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Optional, Union
+from typing import BinaryIO, Optional, Union
 
 import numpy as np
 import torch
 import torch.nn.functional as F
 from torch.utils.data import DataLoader, Subset
 
-from src.data import NO_TREND, SPLITS, CRDataset, Catalog, Sequences, load_cached
+from src.data import (
+    NO_TREND,
+    SPLITS,
+    CRDataset,
+    DCMDataset,
+    Catalog,
+    Sequences,
+    load_cached,
+)
 from src.fc_model import FeatureCrossingConfig
 from src.gcp import GCPConfig
 from src.model import CRModel
-from src.retrieval.ecr_tower import extract_max_sim_queries
+from src.retrieval.ecr_model import ExtendedCRModel
+from src.retrieval.ecr_tower import ExtendedCRConfig, extract_max_sim_queries
 
 CONFIG_KEY = "train"
+RetrievalModel = Union[CRModel, ExtendedCRModel]
+
 
 @dataclass
 class TrainConfig:
@@ -38,7 +54,10 @@ class TrainConfig:
     Every training setting, read from configs/train.yaml.
 
     Attributes:
+        model_type: "cr" for the baseline, "extended_cr" for DCM and trend fusion.
         model_config: Path to the YAML holding the feature-crossing architecture.
+        extended_model_config: Path to the extended query-tower architecture;
+            only read for extended_cr, and saved by value in checkpoints.
         use_history: Give the user tower the purchase-history field.
         use_condition: Give the user tower the trend field. Turning one of these
             off gives the user_only / trend_only variants of the comparison.
@@ -68,8 +87,10 @@ class TrainConfig:
             <run_name>/ once training finishes. Off for smoke runs, so that a
             throwaway run cannot overwrite a real one.
     """
-    
+
+    model_type: str = "cr"
     model_config: str = "configs/model.yaml"
+    extended_model_config: str = "configs/ecr_model.yaml"
     use_history: bool = True
     use_condition: bool = True
     tau: float = 0.05
@@ -89,6 +110,15 @@ class TrainConfig:
     upload_to_bucket: bool = True
 
     def __post_init__(self) -> None:
+        if self.model_type not in ("cr", "extended_cr"):
+            raise ValueError("model_type must be 'cr' or 'extended_cr'")
+        if self.model_type == "extended_cr" and not (
+            self.use_history and self.use_condition
+        ):
+            raise ValueError(
+                "extended_cr requires use_history=true and use_condition=true; "
+                "input ablations are supported by model_type='cr'"
+            )
         if self.tau <= 0:
             raise ValueError(f"tau must be > 0, got {self.tau}")
         if self.grad_clip <= 0:
@@ -108,7 +138,7 @@ class TrainConfig:
                 raise ValueError(f"{name} must be >= 1, got {getattr(self, name)}")
         if self.max_steps is not None and self.max_steps < 1:
             raise ValueError(f"max_steps must be >= 1 or null, got {self.max_steps}")
-        
+
     @classmethod
     def from_dict(cls, cfg: dict) -> "TrainConfig":
         """
@@ -183,6 +213,7 @@ def item_log_prob(sequences: Sequences, n_catalog: int) -> np.ndarray:
     probs = np.maximum(counts, 1) / counts.sum()
     return np.log(probs).astype("float32")
 
+
 def ssm_loss(
     query: torch.Tensor,
     item: torch.Tensor,
@@ -198,8 +229,12 @@ def ssm_loss(
     the same batch are its negatives. The loss is low when every query scores its
     own target above all the others in the batch.
 
+    For the extended model, select the interest vector that best matches each
+    example's positive item. That vector then scores every item in the batch.
+
     Arguments:
         query: (B, d) unit-norm query vectors from the user tower.
+            The extended model supplies (B, K, d) query vectors instead.
         item: (B, d) unit-norm item vectors from the item tower, one per target.
         target: (B,) catalog rows of the targets, for the log p lookup and for
             finding duplicates.
@@ -210,6 +245,9 @@ def ssm_loss(
     Returns:
         A scalar loss, averaged over the batch.
     """
+    if query.ndim == 3:
+        query = extract_max_sim_queries(query, item)
+
     # (B, B): row i is query i scored against every target in the batch, so the
     # correct column of row i is column i.
     logits = query @ item.T / tau
@@ -229,10 +267,12 @@ def ssm_loss(
     labels = torch.arange(len(target), device=logits.device)
     return F.cross_entropy(logits, labels)
 
+
 def set_seed(seed: int) -> None:
     """Seed numpy and torch, so that a run can be repeated."""
     np.random.seed(seed)
     torch.manual_seed(seed)
+
 
 def pick_device() -> torch.device:
     """
@@ -243,9 +283,13 @@ def pick_device() -> torch.device:
     """
     return torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
+
 def build_model(
-    catalog: Catalog, cfg: TrainConfig, model_cfg: FeatureCrossingConfig
-) -> CRModel:
+    catalog: Catalog,
+    cfg: TrainConfig,
+    model_cfg: FeatureCrossingConfig,
+    extended_cfg: Optional[ExtendedCRConfig] = None,
+) -> RetrievalModel:
     """
     Build the model that a training config describes.
 
@@ -253,20 +297,69 @@ def build_model(
     pick the user tower's input fields and are the only thing that differs
     between cr_baseline, user_only and trend_only.
 
+    An extended run uses model_cfg for the item tower and extended_cfg for
+    the DCM and trend-conditioned query tower.
+
     Arguments:
         catalog: The article catalog, from load_cached.
         cfg: The training config, for the two user-tower flags.
+            model_type selects the baseline or the extended model.
         model_cfg: The feature-crossing architecture, read once in train() so
             that the model and the checkpoint cannot disagree about it.
+        extended_cfg: Query architecture read once by train(), or restored
+            from a checkpoint. If omitted for a new extended run, read its YAML.
     Returns:
         A CRModel in its initial random state, on the CPU.
+        An extended run returns an ExtendedCRModel instead.
     """
+    if cfg.model_type == "extended_cr":
+        if extended_cfg is None:
+            extended_cfg = ExtendedCRConfig.from_yaml(cfg.extended_model_config)
+        return ExtendedCRModel(catalog, model_cfg, extended_cfg)
     return CRModel(
         catalog,
         model_cfg,
         use_history=cfg.use_history,
         use_condition=cfg.use_condition,
     )
+
+
+def build_dataset(sequences: Sequences, split: str, cfg: TrainConfig) -> CRDataset:
+    """
+    Build the purchase dataset for the selected model and split.
+
+    Arguments:
+        sequences: The purchases, from load_cached.
+        split: The split to select: "train", "val" or "test".
+        cfg: The training config, for the model type.
+    Returns:
+        A CRDataset for the baseline, or a DCMDataset for the extended model.
+    """
+    dataset_type = DCMDataset if cfg.model_type == "extended_cr" else CRDataset
+    return dataset_type(sequences, split)
+
+
+def prepare_batch(batch, device: torch.device) -> tuple[torch.Tensor, ...]:
+    """
+    Move a batch to the training device, using the same field order for both models.
+
+    Arguments:
+        batch: A tuple from CRDataset or a dictionary from DCMDataset,
+            after DataLoader collation.
+        device: Device to put the batch on.
+    Returns:
+        (history, history_len, target, condition) tensors on device.
+        history has shape (B, MAX_HISTORY_LEN); the other tensors have shape (B,).
+    """
+    if isinstance(batch, dict):
+        batch = (
+            batch["history_ids"],
+            batch["history_len"],
+            batch["target_article_id"],
+            batch["trend_id"],
+        )
+    return tuple(tensor.to(device) for tensor in batch)
+
 
 def sample_val_loader(
     sequences: Sequences, catalog: Catalog, cfg: TrainConfig
@@ -288,9 +381,11 @@ def sample_val_loader(
     Returns:
         A DataLoader over the sample, in a fixed order.
     """
-    dataset = CRDataset(sequences, "val")
+    dataset = build_dataset(sequences, "val", cfg)
     no_trend = catalog.condition_vocab.value_to_idx[NO_TREND]
     keep = np.flatnonzero(sequences.condition[dataset.indices] != no_trend)
+    if len(keep) == 0:
+        raise ValueError("validation split has no purchases with a trend")
 
     if len(keep) > cfg.val_sample:
         rng = np.random.default_rng(cfg.seed)
@@ -302,9 +397,10 @@ def sample_val_loader(
         shuffle=False,
     )
 
+
 @torch.no_grad()
 def encode_catalog(
-    model: CRModel, n_catalog: int, device: torch.device, chunk: int = 16384
+    model: RetrievalModel, n_catalog: int, device: torch.device, chunk: int = 16384
 ) -> torch.Tensor:
     """
     Encode every real article once, so a batch of queries can be scored against
@@ -326,9 +422,10 @@ def encode_catalog(
         [model.encode_items(rows[i : i + chunk]) for i in range(0, len(rows), chunk)]
     )
 
+
 @torch.no_grad()
 def validate(
-    model: CRModel,
+    model: RetrievalModel,
     loader: DataLoader,
     n_catalog: int,
     cfg: TrainConfig,
@@ -355,37 +452,45 @@ def validate(
         The hit rate, between 0 and 1. Guessing at random scores
         val_k / n_catalog, which is 0.0001 for k = 12.
     """
+    was_training = model.training
     model.eval()
-    item_vectors = encode_catalog(model, n_catalog, device)
+    try:
+        item_vectors = encode_catalog(model, n_catalog, device)
+        k = min(cfg.val_k, len(item_vectors))
+        hits = 0
+        total = 0
+        for batch in loader:
+            history, history_len, target, condition = prepare_batch(batch, device)
+            query = model.encode_queries(history, history_len, condition)
+            if query.ndim == 3:
+                # Reduce one head at a time instead of allocating (B, K, N).
+                scores = query[:, 0] @ item_vectors.T
+                for head in range(1, query.size(1)):
+                    scores = torch.maximum(scores, query[:, head] @ item_vectors.T)
+            else:
+                scores = query @ item_vectors.T
 
-    hits = 0
-    total = 0
-    for history, history_len, target, condition in loader:
-        query = model.encode_queries(
-            history.to(device), history_len.to(device), condition.to(device)
-        )
-        if query.ndim == 3:
-            scores = torch.matmul(query, item_vectors.T).max(dim=1).values
-        else:
-            scores = query @ item_vectors.T
-        
-        # The + 1 undoes leaving the padding row out of item_vectors.
-        top = scores.topk(cfg.val_k, dim=-1).indices + 1
-        hits += (top == target.to(device).unsqueeze(1)).any(dim=1).sum().item()
-        total += len(target)
+            # The + 1 undoes leaving the padding row out of item_vectors.
+            top = scores.topk(k, dim=-1).indices + 1
+            hits += (top == target.unsqueeze(1)).any(dim=1).sum().item()
+            total += len(target)
+        if total == 0:
+            raise ValueError("validation loader contains no examples")
+        return hits / total
+    finally:
+        model.train(was_training)
 
-    model.train()
-    return hits / total
 
 def save_checkpoint(
     path: Path,
-    model: CRModel,
+    model: RetrievalModel,
     cfg: TrainConfig,
     model_cfg: FeatureCrossingConfig,
     log_prob: torch.Tensor,
     run_name: str,
     step: int,
     hit: float,
+    extended_cfg: Optional[ExtendedCRConfig] = None,
 ) -> None:
     """
     Write the weights, and everything needed to rebuild the model around them,
@@ -408,13 +513,17 @@ def save_checkpoint(
         run_name: The run this checkpoint belongs to.
         step: The step it was measured at.
         hit: The validation score that made it the best one so far.
+        extended_cfg: The extended query architecture used to build the model.
     """
+    if cfg.model_type == "extended_cr" and extended_cfg is None:
+        raise ValueError("extended_cr checkpoints require the query architecture")
     path.parent.mkdir(parents=True, exist_ok=True)
     torch.save(
         {
             "state_dict": {k: v.cpu() for k, v in model.state_dict().items()},
             "config": cfg.to_dict(),
             "model": model_cfg.to_dict(),
+            "extended_cr": extended_cfg.to_dict() if extended_cfg is not None else None,
             "log_prob": log_prob.cpu(),
             "run_name": run_name,
             "step": step,
@@ -423,8 +532,45 @@ def save_checkpoint(
         path,
     )
 
+
+def load_checkpoint(
+    source: Union[str, Path, BinaryIO],
+    catalog: Catalog,
+    device: Union[str, torch.device] = "cpu",
+) -> RetrievalModel:
+    """
+    Rebuild a trained model from the architecture and weights in its checkpoint.
+
+    The same catalog and vocabularies used during training must be supplied.
+    No architecture YAML or cloud access is needed. Baseline checkpoints made
+    before model_type was added default to CRModel.
+
+    Arguments:
+        source: The local checkpoint path or an open binary file object.
+        catalog: The catalog the model was trained with, from load_cached.
+        device: Device to put the model on. Defaults to the CPU.
+    Returns:
+        The model with its trained weights, in evaluation mode.
+    """
+    checkpoint = torch.load(source, map_location="cpu", weights_only=True)
+    cfg = TrainConfig.from_dict(checkpoint["config"])
+    model_cfg = FeatureCrossingConfig.from_dict(checkpoint["model"])
+    extended_cfg = None
+    if cfg.model_type == "extended_cr":
+        if checkpoint.get("extended_cr") is None:
+            raise ValueError("extended_cr checkpoint is missing its query architecture")
+        extended_cfg = ExtendedCRConfig.from_dict(checkpoint["extended_cr"])
+    model = build_model(catalog, cfg, model_cfg, extended_cfg)
+    model.load_state_dict(checkpoint["state_dict"])
+    return model.to(device).eval()
+
+
 def upload_checkpoint(
-    path: Path, cfg: TrainConfig, model_cfg: FeatureCrossingConfig, run_name: str
+    path: Path,
+    cfg: TrainConfig,
+    model_cfg: FeatureCrossingConfig,
+    run_name: str,
+    extended_cfg: Optional[ExtendedCRConfig] = None,
 ) -> str:
     """
     Copy the finished checkpoint to the bucket, next to a readable config.json.
@@ -441,9 +587,12 @@ def upload_checkpoint(
             training settings.
         run_name: Names the folder in the bucket. Reusing a name overwrites that
             run's checkpoint.
+        extended_cfg: Query architecture saved alongside extended model runs.
     Returns:
         The gs:// URI of the uploaded checkpoint.
     """
+    if cfg.model_type == "extended_cr" and extended_cfg is None:
+        raise ValueError("extended_cr uploads require the query architecture")
     gcp = GCPConfig.from_yaml()
     model_uri = gcp.uri("models", run_name, "model.pt")
 
@@ -451,9 +600,18 @@ def upload_checkpoint(
         shutil.copyfileobj(local, remote)
 
     with gcp.open(gcp.uri("models", run_name, "config.json"), "w") as f:
-        json.dump({**cfg.to_dict(), "model": model_cfg.to_dict()}, f, indent=2)
+        json.dump(
+            {
+                **cfg.to_dict(),
+                "model": model_cfg.to_dict(),
+                "extended_cr": extended_cfg.to_dict() if extended_cfg is not None else None,
+            },
+            f,
+            indent=2,
+        )
 
     return model_uri
+
 
 def train(cfg: TrainConfig, run_name: str) -> None:
     """
@@ -467,25 +625,38 @@ def train(cfg: TrainConfig, run_name: str) -> None:
     device = pick_device()
 
     catalog, sequences = load_cached(GCPConfig.from_yaml())
+    dataset = build_dataset(sequences, "train", cfg)
+    if len(dataset) < cfg.batch_size:
+        raise ValueError(
+            f"train split has {len(dataset)} examples, fewer than batch_size="
+            f"{cfg.batch_size}; drop_last would produce no training batches"
+        )
+    val_loader = sample_val_loader(sequences, catalog, cfg)
     log_prob = torch.from_numpy(
         item_log_prob(sequences, len(catalog.article_ids))
     ).to(device)
 
     model_cfg = FeatureCrossingConfig.from_yaml(cfg.model_config)
-    model = build_model(catalog, cfg, model_cfg).to(device)
+    extended_cfg = (
+        ExtendedCRConfig.from_yaml(cfg.extended_model_config)
+        if cfg.model_type == "extended_cr"
+        else None
+    )
+    model = build_model(catalog, cfg, model_cfg, extended_cfg).to(device)
     optimiser = torch.optim.AdamW(
         model.parameters(), lr=cfg.lr, weight_decay=cfg.weight_decay
     )
     loader = DataLoader(
-        CRDataset(sequences, "train"),
+        dataset,
         batch_size=cfg.batch_size,
         shuffle=True,     # a fresh mix every epoch, so the negatives differ too
         drop_last=True,   # a last batch of one example would have no negatives
         num_workers=cfg.num_workers,
     )
-    print(f"\nrun {run_name} on {device}: {len(loader):,} steps per epoch")
-
-    val_loader = sample_val_loader(sequences, catalog, cfg)
+    print(
+        f"\nrun {run_name} ({cfg.model_type}) on {device}: "
+        f"{len(loader):,} steps per epoch"
+    )
     print(f"validating on {len(val_loader.dataset):,} purchases with a trend")
 
     best = -1.0
@@ -495,23 +666,21 @@ def train(cfg: TrainConfig, run_name: str) -> None:
     stop = False
     for epoch in range(cfg.epochs):
         model.train()
-        for history, history_len, target, condition in loader:
-            history = history.to(device)
-            history_len = history_len.to(device)
-            target = target.to(device)
-            condition = condition.to(device)
+        for batch in loader:
+            history, history_len, target, condition = prepare_batch(batch, device)
 
             item = model.encode_items(target)
             query = model.encode_queries(history, history_len, condition)
 
-            if query.ndim == 3:
-                extract_max_sim_queries(query, item)
-            
             loss = ssm_loss(query, item, target, log_prob, cfg.tau)
+            if not torch.isfinite(loss):
+                raise FloatingPointError(f"nonfinite training loss at step {step}")
 
             optimiser.zero_grad()
             loss.backward()
-            torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.grad_clip)
+            torch.nn.utils.clip_grad_norm_(
+                model.parameters(), cfg.grad_clip, error_if_nonfinite=True
+            )
             optimiser.step()
 
             if step % cfg.log_every == 0:
@@ -522,7 +691,8 @@ def train(cfg: TrainConfig, run_name: str) -> None:
                 if hit > best:
                     best = hit
                     save_checkpoint(
-                        ckpt_path, model, cfg, model_cfg, log_prob, run_name, step, hit
+                        ckpt_path, model, cfg, model_cfg, log_prob, run_name, step, hit,
+                        extended_cfg=extended_cfg,
                     )
                     mark = "  <- best, saved"
                 print(f"  epoch {epoch} step {step:>7,} hit@{cfg.val_k} {hit:.4f}{mark}")
@@ -537,15 +707,18 @@ def train(cfg: TrainConfig, run_name: str) -> None:
     if hit > best:
         best = hit
         save_checkpoint(
-            ckpt_path, model, cfg, model_cfg, log_prob, run_name, step, hit
+            ckpt_path, model, cfg, model_cfg, log_prob, run_name, step, hit,
+            extended_cfg=extended_cfg,
         )
     print(f"finished after {step:,} steps: hit@{cfg.val_k} {hit:.4f}, best {best:.4f}")
     print(f"best checkpoint: {ckpt_path}")
     if cfg.upload_to_bucket:
-        print(f"uploaded to {upload_checkpoint(ckpt_path, cfg, model_cfg, run_name)}")
+        uri = upload_checkpoint(ckpt_path, cfg, model_cfg, run_name, extended_cfg)
+        print(f"uploaded to {uri}")
+
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Train the CR baseline.")
+    parser = argparse.ArgumentParser(description="Train a CR or extended CR model.")
     parser.add_argument(
         "--config", default="configs/train.yaml", help="training config YAML"
     )
