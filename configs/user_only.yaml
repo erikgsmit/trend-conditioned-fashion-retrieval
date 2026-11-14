@@ -1,0 +1,43 @@
+# Training config for the CR baseline.
+# Load with:
+#   TrainConfig.from_yaml("configs/train.yaml")
+#
+# Issue #38 copies this file per run (cr_baseline / user_only / trend_only)
+# and only flips use_history / use_condition.
+
+train:
+  # Which model to build. The feature-crossing architecture itself lives in
+  # configs/model.yaml; these two flags pick the user tower's inputs.
+  model_config: configs/model.yaml
+  use_history: true
+  use_condition: false
+
+  # --- the loss ----------------------------------------------------------
+  # Scores are cosines in [-1, 1], which makes the softmax nearly flat.
+  # Dividing by tau stretches them to [-20, 20] so the loss can tell a good
+  # model from a bad one. Lower = sharper, but less stable.
+  tau: 0.05
+
+  # --- the optimiser -----------------------------------------------------
+  batch_size: 1024 # also the number of in-batch negatives per example
+  lr: 0.001
+  weight_decay: 0.01
+  grad_clip: 1.0
+  # --- how long ----------------------------------------------------------
+  # 27.6M training purchases / 1024 = ~27,000 steps per epoch.
+  epochs: 2
+  max_steps: null # a small number here = the short run the issue asks for
+
+  # --- logging and validation -------------------------------------------
+  log_every: 50 # print the loss every N steps
+  val_every_steps: 2000 # Recall@12 this often, not just once per epoch
+  val_sample: 5000 # validation cases per measurement
+  val_k: 12 # the Kaggle cut-off
+
+  # --- reproducibility ---------------------------------------------------
+  seed: 0
+  num_workers: 0 # > 0 copies the whole Sequences array per worker
+
+  # --- where the checkpoint goes -----------------------------------------
+  out_dir: checkpoints # local, gitignored; best checkpoint while the run goes
+  upload_to_bucket: true # copy it to gs://<bucket>/models/<run_name>/ at the end
