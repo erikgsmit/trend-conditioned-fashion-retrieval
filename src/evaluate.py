@@ -15,8 +15,10 @@ Run from the repo root:
     python -m src.evaluate --split val --methods popularity oracle --limit 2000
     python -m src.evaluate --split test --methods cr_baseline user_only trend_only user_only_trend_filter
     python -m src.evaluate --split test --methods extended_cr --catalog-chunk-size 4096
+    python -m src.evaluate --split test --methods extended_cr --checkpoint checkpoints/extended_cr_gpu.pt --output-dir evaluation_results
 
-Results are saved to gs://<bucket>/results/<method>/<split>/.
+Results are saved to gs://<bucket>/results/<method>/<split>/ by default.
+Use --checkpoint and --output-dir to evaluate a local model and save its CSVs locally.
 """
 
 from __future__ import annotations
@@ -24,6 +26,7 @@ from __future__ import annotations
 import argparse
 import io
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Optional
 
 import numpy as np
@@ -333,20 +336,30 @@ def rank_random(cases: TestCases, n_articles: int, seed: int = 0) -> np.ndarray:
 
 
 def load_trained_model(
-    cfg: GCPConfig, catalog: Catalog, run: str, device: torch.device
+    cfg: GCPConfig | None,
+    catalog: Catalog,
+    run: str,
+    device: torch.device,
+    checkpoint_path: Path | None = None,
 ) -> RetrievalModel:
     """
-    Rebuild a trained model from its checkpoint in gs://<bucket>/models/<run>/,
-    using the training config and architecture saved inside it.
+    Rebuild a trained model from a local checkpoint or gs://<bucket>/models/<run>/.
 
     Arguments:
-        cfg: The GCP config.
+        cfg: The GCP config, used when loading from the bucket.
         catalog: The catalog the model was trained with, from load_cached.
         run: The run name, e.g. "cr_baseline".
         device: Device to put the model on.
+        checkpoint_path: Optional local checkpoint path.
     Returns:
         The model with its trained weights, in evaluation mode.
     """
+    if checkpoint_path is not None:
+        return load_checkpoint(checkpoint_path, catalog, device)
+
+    if cfg is None:
+        raise ValueError("GCP config is required when no local checkpoint is provided")
+
     with cfg.open(cfg.uri("models", run, "model.pt"), "rb") as f:
         return load_checkpoint(io.BytesIO(f.read()), catalog, device)
 
@@ -517,26 +530,38 @@ def summarize(
 
 
 def save_results(
-    cfg: GCPConfig,
+    cfg: GCPConfig | None,
     method: str,
     split: str,
     overall: pd.DataFrame,
     per_trend: pd.DataFrame,
     per_case: pd.DataFrame,
+    output_dir: Path | None = None,
 ) -> str:
     """
-    Save a method's results to gs://<bucket>/results/<method>/<split>/.
+    Save a method's results locally or to gs://<bucket>/results/<method>/<split>/.
     per_case.csv keeps every test case's scores, so two methods can later be
     compared with bootstrap_ci on the difference of their per-case scores.
 
     Returns:
-        The gs:// folder the results were saved to.
+        The local directory or gs:// folder the results were saved to.
     """
-    for name, df in [
+    results = [
         ("summary", overall),
         ("per_trend", per_trend),
         ("per_case", per_case),
-    ]:
+    ]
+    if output_dir is not None:
+        destination = output_dir / method / split
+        destination.mkdir(parents=True, exist_ok=True)
+        for name, df in results:
+            df.to_csv(destination / f"{name}.csv", index=False)
+        return str(destination)
+
+    if cfg is None:
+        raise ValueError("GCP config is required when no local output directory is provided")
+
+    for name, df in results:
         with cfg.open(cfg.uri("results", method, split, f"{name}.csv"), "w") as f:
             df.to_csv(f, index=False)
     return cfg.uri("results", method, split)
@@ -559,7 +584,7 @@ def main():
         default=list(BASELINES),
         choices=list(BASELINES + SELF_CHECKS + TRAINED),
         help="oracle and random are self-checks of the evaluation itself; "
-        "cr_baseline, user_only, trend_only and extended_cr load models/<name>/ from the bucket; "
+        "trained methods load models/<name>/ from the bucket unless --checkpoint is supplied; "
         "user_only_trend_filter uses the user_only model",
     )
     # Limit the number of test cases for a quick run, e.g. to check that the code runs.
@@ -576,11 +601,28 @@ def main():
         help="articles scored per chunk for trained methods",
     )
     parser.add_argument(
+        "--checkpoint",
+        type=Path,
+        default=None,
+        help="local checkpoint to use for a single trained method instead of loading it from GCP",
+    )
+    parser.add_argument(
+        "--output-dir",
+        type=Path,
+        default=None,
+        help="save result CSVs under this local directory instead of uploading them to GCP",
+    )
+    parser.add_argument(
         "--no-save", action="store_true", help="print only, save nothing"
     )
     args = parser.parse_args()
     if args.batch_size < 1 or args.catalog_chunk_size < 1:
         parser.error("--batch-size and --catalog-chunk-size must be positive")
+    if args.checkpoint is not None:
+        if len(args.methods) != 1 or args.methods[0] not in TRAINED:
+            parser.error("--checkpoint requires exactly one trained method")
+        if not args.checkpoint.is_file():
+            parser.error(f"checkpoint file does not exist: {args.checkpoint}")
 
     # Load the cached data and build the test cases.
     cfg = GCPConfig.from_yaml()
@@ -607,7 +649,9 @@ def main():
             )
         elif method in TRAINED:
             run = "user_only" if method == "user_only_trend_filter" else method
-            model = load_trained_model(cfg, catalog, run, device)
+            model = load_trained_model(
+                cfg, catalog, run, device, checkpoint_path=args.checkpoint
+            )
             trend_first = carries if method == "user_only_trend_filter" else None
             ranks, top = rank_model(
                 model, cases, sequences, len(catalog.article_ids), device, trend_first,
@@ -632,9 +676,16 @@ def main():
                 "expected recall:", {f"@{k}": round(v, 4) for k, v in expected.items()}
             )
         elif not args.no_save:
-            print(
-                f"saved to {save_results(cfg, method, args.split, overall, per_trend, per_case)}"
+            destination = save_results(
+                cfg,
+                method,
+                args.split,
+                overall,
+                per_trend,
+                per_case,
+                args.output_dir,
             )
+            print(f"saved to {destination}")
 
 
 if __name__ == "__main__":

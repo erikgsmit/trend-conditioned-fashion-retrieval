@@ -1,12 +1,62 @@
 """Model ranking and training validation integration with known catalog vectors."""
 
 import numpy as np
+import pandas as pd
 import torch
 from torch.utils.data import DataLoader
 
 from src.data import Sequences, compute_history_ends
-from src.evaluate import TIE_TOLERANCE, TestCases as Cases, rank_model
+from src.evaluate import (
+    TIE_TOLERANCE,
+    load_trained_model,
+    rank_model,
+    save_results,
+)
+from src.evaluate import (
+    TestCases as Cases,
+)
 from src.train import TrainConfig, validate
+
+
+def test_local_checkpoint_does_not_read_model_from_gcp(monkeypatch, tmp_path):
+    checkpoint = tmp_path / "extended_cr_gpu.pt"
+    checkpoint.touch()
+    catalog = object()
+    device = torch.device("cpu")
+    model = object()
+    loaded = {}
+
+    def fake_load_checkpoint(source, passed_catalog, passed_device):
+        loaded.update(source=source, catalog=passed_catalog, device=passed_device)
+        return model
+
+    monkeypatch.setattr("src.evaluate.load_checkpoint", fake_load_checkpoint)
+    result = load_trained_model(
+        None, catalog, "extended_cr", device, checkpoint_path=checkpoint
+    )
+
+    assert result is model
+    assert loaded == {
+        "source": checkpoint,
+        "catalog": catalog,
+        "device": device,
+    }
+
+
+def test_save_results_writes_csvs_locally(tmp_path):
+    overall = pd.DataFrame({"metric": ["recall@12"], "mean": [0.5]})
+    per_trend = pd.DataFrame({"trend": ["trend_a"], "recall@12": [0.5]})
+    per_case = pd.DataFrame({"customer": [1], "recall@12": [0.5]})
+
+    saved_to = save_results(
+        None, "extended_cr", "test", overall, per_trend, per_case, tmp_path
+    )
+
+    output = tmp_path / "extended_cr" / "test"
+    assert saved_to == str(output)
+    pd.testing.assert_frame_equal(pd.read_csv(output / "summary.csv"), overall)
+    pd.testing.assert_frame_equal(pd.read_csv(output / "per_trend.csv"), per_trend)
+    pd.testing.assert_frame_equal(pd.read_csv(output / "per_case.csv"), per_case)
 
 
 class FixedModel(torch.nn.Module):
