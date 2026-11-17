@@ -20,6 +20,7 @@ from __future__ import annotations
 import argparse
 import json
 import shutil
+import subprocess
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import BinaryIO, Optional, Union
@@ -475,6 +476,23 @@ def validate(
         model.train(was_training)
 
 
+def _checkpoint_source() -> dict:
+    """Identify the code used by an ECR checkpoint, including local edits."""
+    root = Path(__file__).resolve().parents[1]
+    try:
+        revision = subprocess.run(
+            ["git", "rev-parse", "HEAD"], cwd=root,
+            capture_output=True, text=True, check=True,
+        ).stdout.strip()
+        status = subprocess.run(
+            ["git", "status", "--porcelain", "--untracked-files=normal", "--", "src", "configs"],
+            cwd=root, capture_output=True, text=True, check=True,
+        ).stdout
+    except (OSError, subprocess.CalledProcessError):
+        return {"source_revision": None, "source_dirty": None}
+    return {"source_revision": revision, "source_dirty": bool(status)}
+
+
 def save_checkpoint(
     path: Path,
     model: RetrievalModel,
@@ -508,23 +526,25 @@ def save_checkpoint(
         step: The step it was measured at.
         hit: The validation score that made it the best one so far.
         extended_cfg: The extended query architecture used to build the model.
+            ECR checkpoints also record the source Git commit and whether
+            source/configuration files have uncommitted changes.
     """
     if cfg.model_type == "extended_cr" and extended_cfg is None:
         raise ValueError("extended_cr checkpoints require the query architecture")
     path.parent.mkdir(parents=True, exist_ok=True)
-    torch.save(
-        {
-            "state_dict": {k: v.cpu() for k, v in model.state_dict().items()},
-            "config": cfg.to_dict(),
-            "model": model_cfg.to_dict(),
-            "extended_cr": extended_cfg.to_dict() if extended_cfg is not None else None,
-            "log_prob": log_prob.cpu(),
-            "run_name": run_name,
-            "step": step,
-            "val_hit_at_k": hit,
-        },
-        path,
-    )
+    checkpoint = {
+        "state_dict": {k: v.cpu() for k, v in model.state_dict().items()},
+        "config": cfg.to_dict(),
+        "model": model_cfg.to_dict(),
+        "extended_cr": extended_cfg.to_dict() if extended_cfg is not None else None,
+        "log_prob": log_prob.cpu(),
+        "run_name": run_name,
+        "step": step,
+        "val_hit_at_k": hit,
+    }
+    if cfg.model_type == "extended_cr":
+        checkpoint.update(_checkpoint_source())
+    torch.save(checkpoint, path)
 
 
 def load_checkpoint(
@@ -553,6 +573,11 @@ def load_checkpoint(
     if cfg.model_type == "extended_cr":
         if checkpoint.get("extended_cr") is None:
             raise ValueError("extended_cr checkpoint is missing its query architecture")
+        if checkpoint["extended_cr"].get("dcm_type") != "paper":
+            raise ValueError(
+                "Old DCM checkpoint: load it with the Git commit used to train the old model. "
+                "This branch loads feature-based paper DCM checkpoints."
+            )
         extended_cfg = ExtendedCRConfig.from_dict(checkpoint["extended_cr"])
     model = build_model(catalog, cfg, model_cfg, extended_cfg)
     model.load_state_dict(checkpoint["state_dict"])
