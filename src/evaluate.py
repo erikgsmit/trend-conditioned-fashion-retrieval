@@ -394,13 +394,14 @@ def rank_model(
             carrying the requested trend to the front, keeping their order, for
             the user-only + trend filter baseline. None ranks by score only.
         batch_size: Test cases scored at once. Lower it if the GPU runs out of memory.
-        catalog_chunk_size: Articles scored at once. Bounds score and rank
-            comparison memory without changing the full-catalog ranking.
+        catalog_chunk_size: Articles scored at once for multi-vector models.
+            Baseline CR retains its original full-catalog scoring and topk.
     Returns:
         (ranks, top):
             ranks: (A,) 0-based rank of every correct answer.
             top: (C, min(N, max(ADHERENCE_KS))) the first catalog rows of each
-                case's ranking. Exact ties use lower catalog row first.
+                case's ranking. Multi-vector models break exact ties by lower
+                catalog row; baseline CR retains torch.topk's tie behavior.
     """
     if batch_size < 1 or catalog_chunk_size < 1:
         raise ValueError("batch_size and catalog_chunk_size must be positive")
@@ -433,6 +434,20 @@ def rank_model(
         answer_col = torch.from_numpy(cases.answers[a0:a1].astype(np.int64) - 1).to(
             device
         )
+        if queries.ndim == 2:
+            # Keep the baseline evaluator's original matrix multiplication,
+            # answer-score lookup and torch.topk selection, including ties.
+            scores = queries @ items.T
+            if on_trend is not None:
+                scores = scores + 10.0 * on_trend[:, condition].T.float()
+            answer_scores = scores[answer_case, answer_col].unsqueeze(1)
+            diff = scores[answer_case] - answer_scores
+            higher = (diff > TIE_TOLERANCE).sum(dim=1)
+            tied = (diff.abs() <= TIE_TOLERANCE).sum(dim=1) - 1
+            ranks[a0:a1] = (higher.double() + tied.double() / 2).cpu().numpy()
+            top[start:end] = (scores.topk(top_k, dim=1).indices + 1).cpu().numpy()
+            continue
+
         answer_scores = score_pairs(queries[answer_case], items[answer_col])
         if on_trend is not None:
             answer_scores += 10.0 * on_trend[answer_col, condition[answer_case]].float()
@@ -598,7 +613,7 @@ def main():
     parser.add_argument("--batch-size", type=int, default=256, help="model query batch size")
     parser.add_argument(
         "--catalog-chunk-size", type=int, default=DEFAULT_CATALOG_CHUNK_SIZE,
-        help="articles scored per chunk for trained methods",
+        help="articles scored per chunk for multi-vector models",
     )
     parser.add_argument(
         "--checkpoint",

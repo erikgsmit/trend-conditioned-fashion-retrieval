@@ -463,7 +463,12 @@ def validate(
         for batch in loader:
             history, history_len, target, condition = prepare_batch(batch, device)
             query = model.encode_queries(history, history_len, condition)
-            _, top = topk_catalog(query, item_vectors, k)
+            if query.ndim == 2:
+                # Preserve baseline CR's full-catalog scoring and topk tie behavior.
+                scores = query @ item_vectors.T
+                top = scores.topk(k, dim=-1).indices + 1
+            else:
+                _, top = topk_catalog(query, item_vectors, k)
             hits += (top == target.unsqueeze(1)).any(dim=1).sum().item()
             total += len(target)
         if total == 0:

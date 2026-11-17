@@ -2,6 +2,7 @@
 
 import numpy as np
 import pandas as pd
+import pytest
 import torch
 from torch.utils.data import DataLoader
 
@@ -118,7 +119,68 @@ def test_single_vector_ranks_and_top_lists():
     cases, sequences = _cases_and_sequences()
     ranks, top = rank_model(model, cases, sequences, 7, torch.device("cpu"))
     assert ranks.tolist() == [0.0, 5.0, 1.0]
-    assert top.tolist() == [[1, 5, 2, 4, 6, 3], [3, 6, 2, 4, 5, 1]]
+    scores = model.queries[cases.condition] @ model.items[1:].T
+    expected_top = scores.topk(6, dim=1).indices + 1
+    np.testing.assert_array_equal(top, expected_top.numpy())
+
+
+@pytest.mark.parametrize("chunk_size", [1, 4, 100])
+@pytest.mark.parametrize("trend_filter", [False, True])
+def test_baseline_preserves_original_evaluator_at_tied_cutoff(
+    monkeypatch, chunk_size, trend_filter
+):
+    # All items tie before filtering. A top-2 cutoff exposes tie selection,
+    # including the user-only + trend-filter baseline.
+    monkeypatch.setattr("src.evaluate.ADHERENCE_KS", (2,))
+    model = FixedModel(multi_vector=False).eval()
+    model.items[1:] = torch.tensor([1.0, 0.0])
+    cases, sequences = _cases_and_sequences()
+    carries = np.zeros((7, 3), dtype=bool)
+    carries[[3, 4], 1] = True
+    carries[5, 2] = True
+
+    # Reference: the original dense baseline evaluator, including reading
+    # answer scores directly from the same catalog score matrix.
+    scores = model.queries[cases.condition] @ model.items[1:].T
+    if trend_filter:
+        scores = scores + 10.0 * torch.from_numpy(carries[1:, cases.condition].T).float()
+    answer_case = torch.tensor([0, 0, 1])
+    answer_col = torch.from_numpy(cases.answers - 1)
+    diff = scores[answer_case] - scores[answer_case, answer_col].unsqueeze(1)
+    expected_ranks = (
+        (diff > TIE_TOLERANCE).sum(dim=1).double()
+        + ((diff.abs() <= TIE_TOLERANCE).sum(dim=1).double() - 1) / 2
+    )
+    expected_top = scores.topk(2, dim=1).indices + 1
+
+    ranks, top = rank_model(
+        model, cases, sequences, 7, torch.device("cpu"),
+        trend_first=carries if trend_filter else None,
+        catalog_chunk_size=chunk_size,
+    )
+    np.testing.assert_array_equal(ranks, expected_ranks.numpy())
+    np.testing.assert_array_equal(top, expected_top.numpy())
+
+
+def test_baseline_validation_preserves_original_topk_with_ties():
+    model = FixedModel(multi_vector=False).train()
+    model.items[1:] = torch.tensor([1.0, 0.0])
+    cfg = TrainConfig(val_k=2)
+    scores = model.queries[1:2] @ model.items[1:].T
+    original_top = (scores.topk(cfg.val_k, dim=-1).indices + 1)[0].tolist()
+
+    # Check each possible purchased item separately so selecting a different
+    # member of the tied group cannot hide behind the same aggregate hit rate.
+    for target in range(1, 7):
+        dataset = [(
+            torch.zeros(3, dtype=torch.long), torch.tensor(0),
+            torch.tensor(target), torch.tensor(1),
+        )]
+        hit = validate(
+            model, DataLoader(dataset), 7, cfg, torch.device("cpu")
+        )
+        assert hit == float(target in original_top)
+        assert model.training
 
 
 def test_trend_filter_moves_matching_articles_first():
@@ -144,8 +206,9 @@ def test_top_lists_do_not_depend_on_known_answers():
     np.testing.assert_array_equal(original, updated)
 
 
-def test_near_ties_retain_expected_rank_across_catalog_chunks():
-    model = FixedModel(multi_vector=False).eval()
+@pytest.mark.parametrize("multi_vector", [False, True])
+def test_near_ties_retain_expected_rank_across_catalog_chunks(multi_vector):
+    model = FixedModel(multi_vector=multi_vector).eval()
     model.items[2] = torch.tensor([1.0 - TIE_TOLERANCE / 2, 0.0])
     cases, sequences = _cases_and_sequences()
     for chunk_size in (1, 4, 100):
