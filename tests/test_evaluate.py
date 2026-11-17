@@ -111,7 +111,9 @@ def test_multi_vector_ranks_and_top_lists():
     )
     # Articles 1 and 2 tie for first; articles 3 and 4 tie for fifth.
     assert ranks.tolist() == [0.5, 4.5, 2.0]
-    assert top.tolist() == [[1, 2, 5, 6, 3, 4], [3, 4, 6, 1, 2, 5]]
+    scores = (model.queries[cases.condition] @ model.items[1:].T).amax(dim=1)
+    expected_top = scores.topk(6, dim=1).indices + 1
+    np.testing.assert_array_equal(top, expected_top.numpy())
 
 
 def test_single_vector_ranks_and_top_lists():
@@ -126,13 +128,14 @@ def test_single_vector_ranks_and_top_lists():
 
 @pytest.mark.parametrize("chunk_size", [1, 4, 100])
 @pytest.mark.parametrize("trend_filter", [False, True])
-def test_baseline_preserves_original_evaluator_at_tied_cutoff(
-    monkeypatch, chunk_size, trend_filter
+@pytest.mark.parametrize("multi_vector", [False, True])
+def test_models_use_original_evaluator_at_tied_cutoff(
+    monkeypatch, chunk_size, trend_filter, multi_vector
 ):
     # All items tie before filtering. A top-2 cutoff exposes tie selection,
     # including the user-only + trend-filter baseline.
     monkeypatch.setattr("src.evaluate.ADHERENCE_KS", (2,))
-    model = FixedModel(multi_vector=False).eval()
+    model = FixedModel(multi_vector=multi_vector).eval()
     model.items[1:] = torch.tensor([1.0, 0.0])
     cases, sequences = _cases_and_sequences()
     carries = np.zeros((7, 3), dtype=bool)
@@ -142,6 +145,8 @@ def test_baseline_preserves_original_evaluator_at_tied_cutoff(
     # Reference: the original dense baseline evaluator, including reading
     # answer scores directly from the same catalog score matrix.
     scores = model.queries[cases.condition] @ model.items[1:].T
+    if multi_vector:
+        scores = scores.amax(dim=1)
     if trend_filter:
         scores = scores + 10.0 * torch.from_numpy(carries[1:, cases.condition].T).float()
     answer_case = torch.tensor([0, 0, 1])
@@ -162,11 +167,14 @@ def test_baseline_preserves_original_evaluator_at_tied_cutoff(
     np.testing.assert_array_equal(top, expected_top.numpy())
 
 
-def test_baseline_validation_preserves_original_topk_with_ties():
-    model = FixedModel(multi_vector=False).train()
+@pytest.mark.parametrize("multi_vector", [False, True])
+def test_validation_uses_original_topk_with_ties(multi_vector):
+    model = FixedModel(multi_vector=multi_vector).train()
     model.items[1:] = torch.tensor([1.0, 0.0])
     cfg = TrainConfig(val_k=2)
     scores = model.queries[1:2] @ model.items[1:].T
+    if multi_vector:
+        scores = scores.amax(dim=1)
     original_top = (scores.topk(cfg.val_k, dim=-1).indices + 1)[0].tolist()
 
     # Check each possible purchased item separately so selecting a different
@@ -194,7 +202,10 @@ def test_trend_filter_moves_matching_articles_first():
         trend_first=carries, catalog_chunk_size=2,
     )
     assert ranks.tolist() == [2.5, 0.5, 3.0]
-    assert top.tolist() == [[3, 4, 1, 2, 5, 6], [5, 3, 4, 6, 1, 2]]
+    scores = (model.queries[cases.condition] @ model.items[1:].T).amax(dim=1)
+    scores = scores + 10.0 * torch.from_numpy(carries[1:, cases.condition].T).float()
+    expected_top = scores.topk(6, dim=1).indices + 1
+    np.testing.assert_array_equal(top, expected_top.numpy())
 
 
 def test_top_lists_do_not_depend_on_known_answers():

@@ -43,7 +43,7 @@ from src.gcp import GCPConfig
 from src.model import CRModel
 from src.retrieval.ecr_model import ExtendedCRModel
 from src.retrieval.ecr_tower import ExtendedCRConfig, extract_max_sim_queries
-from src.retrieval.scoring import topk_catalog
+from src.retrieval.scoring import score_items
 
 CONFIG_KEY = "train"
 RetrievalModel = Union[CRModel, ExtendedCRModel]
@@ -463,12 +463,9 @@ def validate(
         for batch in loader:
             history, history_len, target, condition = prepare_batch(batch, device)
             query = model.encode_queries(history, history_len, condition)
-            if query.ndim == 2:
-                # Preserve baseline CR's full-catalog scoring and topk tie behavior.
-                scores = query @ item_vectors.T
-                top = scores.topk(k, dim=-1).indices + 1
-            else:
-                _, top = topk_catalog(query, item_vectors, k)
+            # Both models use the original full-catalog topk tie behavior.
+            scores = score_items(query, item_vectors)
+            top = scores.topk(k, dim=-1).indices + 1
             hits += (top == target.unsqueeze(1)).any(dim=1).sum().item()
             total += len(target)
         if total == 0:

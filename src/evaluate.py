@@ -14,7 +14,7 @@ Run from the repo root:
     python -m src.evaluate --split test
     python -m src.evaluate --split val --methods popularity oracle --limit 2000
     python -m src.evaluate --split test --methods cr_baseline user_only trend_only user_only_trend_filter
-    python -m src.evaluate --split test --methods extended_cr --catalog-chunk-size 4096
+    python -m src.evaluate --split test --methods extended_cr
     python -m src.evaluate --split test --methods extended_cr --checkpoint checkpoints/extended_cr_gpu.pt --output-dir evaluation_results
 
 Results are saved to gs://<bucket>/results/<method>/<split>/ by default.
@@ -46,9 +46,7 @@ from src.gcp import GCPConfig
 from src.metrics import bootstrap_ci, ndcg_at_k, recall_at_k, trend_adherence
 from src.retrieval.scoring import (
     DEFAULT_CATALOG_CHUNK_SIZE,
-    iter_catalog_scores,
-    merge_topk,
-    score_pairs,
+    score_items,
 )
 from src.train import RetrievalModel, encode_catalog, load_checkpoint, pick_device
 
@@ -394,14 +392,13 @@ def rank_model(
             carrying the requested trend to the front, keeping their order, for
             the user-only + trend filter baseline. None ranks by score only.
         batch_size: Test cases scored at once. Lower it if the GPU runs out of memory.
-        catalog_chunk_size: Articles scored at once for multi-vector models.
-            Baseline CR retains its original full-catalog scoring and topk.
+        catalog_chunk_size: Retained for call compatibility. Both models score
+            the full catalog, so this argument does not control scoring memory.
     Returns:
         (ranks, top):
             ranks: (A,) 0-based rank of every correct answer.
             top: (C, min(N, max(ADHERENCE_KS))) the first catalog rows of each
-                case's ranking. Multi-vector models break exact ties by lower
-                catalog row; baseline CR retains torch.topk's tie behavior.
+                case's ranking. Both models use torch.topk's tie behavior.
     """
     if batch_size < 1 or catalog_chunk_size < 1:
         raise ValueError("batch_size and catalog_chunk_size must be positive")
@@ -434,42 +431,15 @@ def rank_model(
         answer_col = torch.from_numpy(cases.answers[a0:a1].astype(np.int64) - 1).to(
             device
         )
-        if queries.ndim == 2:
-            # Keep the baseline evaluator's original matrix multiplication,
-            # answer-score lookup and torch.topk selection, including ties.
-            scores = queries @ items.T
-            if on_trend is not None:
-                scores = scores + 10.0 * on_trend[:, condition].T.float()
-            answer_scores = scores[answer_case, answer_col].unsqueeze(1)
-            diff = scores[answer_case] - answer_scores
-            higher = (diff > TIE_TOLERANCE).sum(dim=1)
-            tied = (diff.abs() <= TIE_TOLERANCE).sum(dim=1) - 1
-            ranks[a0:a1] = (higher.double() + tied.double() / 2).cpu().numpy()
-            top[start:end] = (scores.topk(top_k, dim=1).indices + 1).cpu().numpy()
-            continue
-
-        answer_scores = score_pairs(queries[answer_case], items[answer_col])
+        scores = score_items(queries, items)
         if on_trend is not None:
-            answer_scores += 10.0 * on_trend[answer_col, condition[answer_case]].float()
-
-        higher = torch.zeros(len(answer_col), dtype=torch.long, device=device)
-        tied = torch.zeros_like(higher)
-        best = None
-        for offset, scores in iter_catalog_scores(queries, items, catalog_chunk_size):
-            if on_trend is not None:
-                # Unit-vector dot products lie in [-1, 1]; +10 puts articles
-                # carrying the requested trend ahead of all other articles.
-                scores += 10.0 * on_trend[offset : offset + scores.size(1), condition].T.float()
-            best = merge_topk(best, scores, offset + 1, top_k)
-
-            # Compute answer ranks over every chunk, retaining the original
-            # expected-rank treatment of ties. Answers do not affect top-k.
-            diff = scores[answer_case] - answer_scores.unsqueeze(1)
-            higher += (diff > TIE_TOLERANCE).sum(dim=1)
-            tied += (diff.abs() <= TIE_TOLERANCE).sum(dim=1)
-
-        ranks[a0:a1] = (higher.double() + (tied.double() - 1) / 2).cpu().numpy()
-        top[start:end] = best[1].cpu().numpy()
+            scores = scores + 10.0 * on_trend[:, condition].T.float()
+        answer_scores = scores[answer_case, answer_col].unsqueeze(1)
+        diff = scores[answer_case] - answer_scores
+        higher = (diff > TIE_TOLERANCE).sum(dim=1)
+        tied = (diff.abs() <= TIE_TOLERANCE).sum(dim=1) - 1
+        ranks[a0:a1] = (higher.double() + tied.double() / 2).cpu().numpy()
+        top[start:end] = (scores.topk(top_k, dim=1).indices + 1).cpu().numpy()
 
     return ranks, top
 
@@ -613,7 +583,7 @@ def main():
     parser.add_argument("--batch-size", type=int, default=256, help="model query batch size")
     parser.add_argument(
         "--catalog-chunk-size", type=int, default=DEFAULT_CATALOG_CHUNK_SIZE,
-        help="articles scored per chunk for multi-vector models",
+        help="compatibility option; models score the full catalog",
     )
     parser.add_argument(
         "--checkpoint",
