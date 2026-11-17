@@ -16,7 +16,7 @@ class ExtendedCRConfig:
     """
     Query-tower settings; retrieval width comes from the item tower.
 
-    history_embed_dim is the width of the DCM's article-ID embedding table.
+    history_embed_dim is the width of each history categorical feature field.
     trend_embed_dim is the width of the separate condition embedding table.
     num_interests=1 keeps a single head; larger values enable multiple heads.
     """
@@ -24,12 +24,23 @@ class ExtendedCRConfig:
     num_interests: int = 4
     history_embed_dim: int = 64
     trend_embed_dim: int = 64
+    dcm_type: str = "paper"
+    dcm_iterations: int = 3
+    dcm_hidden_dim: int | None = None
 
     def __post_init__(self) -> None:
-        for name in ("num_interests", "history_embed_dim", "trend_embed_dim"):
+        for name in (
+            "num_interests", "history_embed_dim", "trend_embed_dim", "dcm_iterations"
+        ):
             value = getattr(self, name)
             if type(value) is not int or value < 1:
                 raise ValueError(f"{name} must be a positive integer, got {value!r}")
+        if self.dcm_hidden_dim is not None and (
+            type(self.dcm_hidden_dim) is not int or self.dcm_hidden_dim < 1
+        ):
+            raise ValueError("dcm_hidden_dim must be a positive integer or None")
+        if self.dcm_type != "paper":
+            raise ValueError("dcm_type must be 'paper'; use the old code for old DCM models")
 
     @classmethod
     def from_dict(cls, cfg: dict) -> "ExtendedCRConfig":
@@ -136,9 +147,17 @@ class ExtendedCR(nn.Module):
         c_trend = self.trend_embeddings(trend_ids)
         c_trend = F.normalize(self.trend_proj(c_trend), p=2, dim=-1)
 
+        # Paper DCM returns squashed centroids, whose lengths carry routing
+        # confidence. Normalize only for trend similarity; preserve their
+        # original magnitudes in the fusion input.
+        active_heads = u_implicit.norm(dim=-1) > 0
+        directions = F.normalize(u_implicit, p=2, dim=-1)
         trend_alignment = torch.bmm(
-            u_implicit, c_trend.unsqueeze(-1)
+            directions, c_trend.unsqueeze(-1)
         ).squeeze(-1)
+        # All-empty histories retain uniform trend-only heads without NaNs.
+        gate_mask = active_heads | ~active_heads.any(dim=1, keepdim=True)
+        trend_alignment = trend_alignment.masked_fill(~gate_mask, float("-inf"))
 
         alpha_K = F.softmax(trend_alignment, dim=-1).unsqueeze(-1)
 
@@ -152,4 +171,12 @@ class ExtendedCR(nn.Module):
 
         """DCM already returns zero interests for empty histories.
         Keep the trend signal here so cold-start requests can still retrieve articles."""
-        return F.normalize(fused_queries, p=2, dim=-1)
+        queries = F.normalize(fused_queries, p=2, dim=-1)
+        # Short histories have fewer than K active centroids. Repeating an
+        # active query keeps their catalog maximum unchanged; a trend-only
+        # inactive head could otherwise spuriously outrank the real interests.
+        first_active = active_heads.long().argmax(dim=1)
+        first_query = queries[
+            torch.arange(len(queries), device=queries.device), first_active
+        ].unsqueeze(1)
+        return torch.where(active_heads.unsqueeze(-1), queries, first_query)

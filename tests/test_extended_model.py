@@ -17,7 +17,7 @@ from src.data import (
     compute_history_ends,
 )
 from src.fc_model import FeatureCrossingConfig
-from src.retrieval.ecr_model import ExtendedCRModel
+from src.retrieval.ecr_model import ExtendedCRModel, HistoryFeatureEmbedding
 from src.retrieval.ecr_tower import ExtendedCRConfig, extract_max_sim_queries
 from src.retrieval.scoring import topk_catalog
 
@@ -93,9 +93,18 @@ def test_shared_catalog_ids_and_condition_codes(catalog):
     model = _model(catalog).eval()
     dcm_embeddings = model.user_tower.dcm_encoder.item_embeddings
     trend_embeddings = model.user_tower.trend_embeddings
-    assert dcm_embeddings.num_embeddings == len(catalog.article_ids)
+    assert isinstance(dcm_embeddings, HistoryFeatureEmbedding)
+    assert dcm_embeddings.feature_codes.shape == (
+        len(catalog.article_ids), len(ITEM_FEATURE_COLS)
+    )
+    assert dcm_embeddings.embedding_dim == len(ITEM_FEATURE_COLS) * 7
     assert trend_embeddings.num_embeddings == len(catalog.condition_vocab)
     assert dcm_embeddings.padding_idx == trend_embeddings.padding_idx == PAD_IDX
+    for name in ITEM_FEATURE_COLS:
+        assert (
+            dcm_embeddings.embedding.embeddings[name]
+            is not model.item_tower.embedding.embeddings[name]
+        )
 
     # Use examples produced by the shared dataset, including an empty history
     # and the real NO_TREND code, rather than inventing a second ID mapping.
@@ -116,6 +125,33 @@ def test_shared_catalog_ids_and_condition_codes(catalog):
     assert history[2, -2:].tolist() == [7, 8]
     assert model.encode_queries(history, lengths, conditions).shape == (3, 4, 12)
     assert model.encode_items(targets).shape == (3, 12)
+
+
+def test_history_representation_depends_on_features_instead_of_article_id(catalog):
+    # Two catalog rows with identical content must have identical history
+    # representations: there is no learned article-ID table in paper DCM.
+    for codes in catalog.features.values():
+        codes[2] = codes[1]
+    model = _model(catalog).eval()
+    dcm = model.user_tower.dcm_encoder
+    output = dcm(torch.tensor([[0, 1], [0, 2]]), torch.tensor([1, 1]))
+    torch.testing.assert_close(output[0], output[1])
+
+
+def test_history_with_any_missing_feature_excludes_that_item(catalog):
+    catalog.features[ITEM_FEATURE_COLS[0]][1] = PAD_IDX
+    model = _model(catalog).eval()
+    provider = model.user_tower.dcm_encoder.item_embeddings
+    assert provider.valid_mask(torch.tensor([[0, 1, 2]])).tolist() == [[False, False, True]]
+    history = torch.tensor([[0, 1, 2], [0, 0, 2], [0, 0, 1]])
+    lengths = torch.tensor([2, 1, 1])
+    conditions = torch.full((3,), catalog.condition_vocab.value_to_idx["TRD_001"])
+    queries = model.encode_queries(history, lengths, conditions)
+    torch.testing.assert_close(queries[0], queries[1])
+    empty = model.encode_queries(
+        torch.zeros_like(history[:1]), torch.tensor([0]), conditions[:1]
+    )
+    torch.testing.assert_close(queries[2], empty[0])
 
 
 def test_queries_depend_on_history_and_trend_but_not_padding(catalog):
@@ -182,9 +218,8 @@ def test_retrieval_loss_reaches_both_towers_and_preserves_padding(catalog):
 
     tower = model.user_tower
     for parameter in (
-        tower.dcm_encoder.latent_clusters,
-        tower.dcm_encoder.item_embeddings.weight,
-        tower.dcm_encoder.proj.weight,
+        tower.dcm_encoder.item_mlp[0].weight,
+        tower.dcm_encoder.item_mlp[2].weight,
         tower.trend_embeddings.weight,
         tower.trend_proj.weight,
         tower.fusion_mlp[0].weight,
@@ -192,7 +227,9 @@ def test_retrieval_loss_reaches_both_towers_and_preserves_padding(catalog):
     ):
         assert parameter.grad.abs().sum() > 0
 
-    embeddings = [tower.dcm_encoder.item_embeddings, tower.trend_embeddings]
+    embeddings = list(tower.dcm_encoder.item_embeddings.embedding.embeddings.values())
+    assert all(embedding.weight.grad.abs().sum() > 0 for embedding in embeddings)
+    embeddings.append(tower.trend_embeddings)
     embeddings.extend(model.item_tower.embedding.embeddings.values())
     for embedding in embeddings:
         assert torch.count_nonzero(embedding.weight.grad[PAD_IDX]) == 0
@@ -212,14 +249,33 @@ def test_extended_model_on_cuda(catalog):
 
 def test_example_config_and_serialization():
     config = ExtendedCRConfig.from_yaml("configs/ecr_model.yaml")
+    assert config.dcm_type == "paper"
     assert ExtendedCRConfig.from_dict(config.to_dict()) == config
 
 
-@pytest.mark.parametrize("name", ["num_interests", "history_embed_dim", "trend_embed_dim"])
+def test_unversioned_experiment_dict_uses_paper_encoder():
+    assert ExtendedCRConfig.from_dict({"num_interests": 2}).dcm_type == "paper"
+
+
+def test_unversioned_yaml_uses_paper_encoder(tmp_path):
+    path = tmp_path / "ecr.yaml"
+    path.write_text("extended_cr:\n  num_interests: 2\n")
+    assert ExtendedCRConfig.from_yaml(path).dcm_type == "paper"
+
+
+@pytest.mark.parametrize("name", [
+    "num_interests", "history_embed_dim", "trend_embed_dim", "dcm_iterations",
+    "dcm_hidden_dim",
+])
 @pytest.mark.parametrize("value", [0, -1, 1.5, True])
 def test_config_rejects_invalid_dimensions(name, value):
     with pytest.raises(ValueError, match=name):
         ExtendedCRConfig.from_dict({name: value})
+
+
+def test_config_rejects_unknown_dcm_type():
+    with pytest.raises(ValueError, match="dcm_type"):
+        ExtendedCRConfig(dcm_type="attention")
 
 
 def test_config_rejects_unknown_keys():

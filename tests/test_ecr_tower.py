@@ -1,3 +1,5 @@
+from copy import deepcopy
+
 import pytest
 import torch
 import torch.nn as nn 
@@ -100,6 +102,24 @@ def test_tower_rejects_incompatible_dcm_dimension(tower_setup):
         ExtendedCR(
             tower.dcm_encoder, tower.trend_embeddings, output_dim=7
         )
+
+
+def test_short_history_repeats_active_queries_without_changing_scores(tower_setup):
+    tower = tower_setup["tower"].eval()
+    single = deepcopy(tower)
+    single.dcm_encoder.num_interests = 1
+    history = torch.tensor([[0, 0, 5]])
+    lengths = torch.tensor([1])
+    trends = torch.tensor([1])
+    queries = tower(history, lengths, trends)
+    single_query = single(history, lengths, trends)
+    torch.testing.assert_close(queries, single_query.expand_as(queries))
+    candidates = torch.randn(10, tower.output_dim)
+    torch.testing.assert_close(
+        (queries @ candidates.T).amax(dim=1),
+        (single_query @ candidates.T).squeeze(1),
+    )
+
 
 def test_extract_max_sim_queries_argmax_routing():
     """Verifies Max-Sim argmax query selection logic."""

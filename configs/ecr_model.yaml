@@ -3,9 +3,16 @@
 #   ExtendedCRConfig.from_yaml("configs/ecr_model.yaml")
 
 extended_cr:
+  # Paper DCM: feature summary, farthest-point initialization and dynamic routing.
+  # Identifies new checkpoints; old DCM checkpoints use the old code revision.
+  dcm_type: paper
   # Number of interest vectors learned from the purchase history.
   num_interests: 4 # set to 1 for a single-head version
-  # Width of the article-ID embedding table used by the DCM.
+  # Width of each categorical history feature embedding before concatenation.
   history_embed_dim: 64
   # Width of the separate condition embedding table.
   trend_embed_dim: 64
+  # Paper does not specify a routing count; three is our explicit default.
+  dcm_iterations: 3
+  # Eq. 4 MLP hidden width; null uses the retrieval output width D.
+  dcm_hidden_dim: null

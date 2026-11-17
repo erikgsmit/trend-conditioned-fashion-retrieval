@@ -7,23 +7,57 @@ import torch.nn as nn
 
 from src.data import PAD_IDX, Catalog
 from src.fc_model import FeatureCrossingConfig
-from src.model import ItemTower
+from src.model import FieldEmbedding, ItemTower
 from src.retrieval.dcm_encoder import DCMEncoder
 from src.retrieval.ecr_tower import ExtendedCR, ExtendedCRConfig
 
 
-class ExtendedCRModel(nn.Module):
-    """DCM and trend fusion paired with the existing categorical ItemTower.
+class HistoryFeatureEmbedding(nn.Module):
+    """Map shared catalog rows to concatenated categorical feature embeddings.
 
-    The history encoder has its own learned article-ID table, indexed by the
-    same catalog rows as ItemTower. It does not share the item tower's feature
-    embeddings: ID embeddings describe past purchases, while the item tower
-    represents candidate articles through their categorical attributes. Both
-    paths are registered in this model so a retrieval loss can train them
-    jointly into the same output space.
+    These feature tables are separate from the candidate ItemTower. Catalog
+    codes move with the module, avoiding CPU lookups on the history path.
+    They are reconstructed from the same catalog when loading a checkpoint.
+    """
+
+    padding_idx = PAD_IDX
+
+    def __init__(self, catalog: Catalog, field_dim: int):
+        super().__init__()
+        self.embedding = FieldEmbedding(catalog.feature_vocabs, field_dim)
+        self.embedding_dim = len(self.embedding.feature_cols) * field_dim
+        self.register_buffer(
+            "feature_codes",
+            torch.stack([
+                torch.as_tensor(catalog.features[name], dtype=torch.long)
+                for name in self.embedding.feature_cols
+            ], dim=-1),
+            persistent=False,
+        )
+
+    def forward(self, rows: torch.Tensor) -> torch.Tensor:
+        codes = self.feature_codes[rows]
+        fields = self.embedding({
+            name: codes[..., index]
+            for index, name in enumerate(self.embedding.feature_cols)
+        })
+        return fields.flatten(start_dim=-2)
+
+    def valid_mask(self, rows: torch.Tensor) -> torch.Tensor:
+        """Paper history items require every categorical feature to be present."""
+        return (rows != PAD_IDX) & (self.feature_codes[rows] > PAD_IDX).all(dim=-1)
+
+
+class ExtendedCRModel(nn.Module):
+    """Paper DCM and trend fusion paired with the categorical ItemTower.
+
+    History article IDs look up categorical features, then DCM summarizes each
+    item and dynamically clusters the resulting vectors. There is no learned
+    article-ID embedding table in this path. Old DCM checkpoints are loaded
+    with the code revision used to train them.
 
     Condition IDs come from catalog.condition_vocab, including NO_TREND;
-    PAD_IDX remains reserved for padding in both new embedding tables.
+    PAD_IDX remains reserved for missing features and condition padding.
     """
 
     def __init__(
@@ -40,16 +74,17 @@ class ExtendedCRModel(nn.Module):
         # width, so both towers agree even without an explicit projection.
         self.output_dim = self.item_tower.crossing.output_dim
 
-        history_embeddings = nn.Embedding(
-            len(catalog.article_ids), extended_cfg.history_embed_dim, padding_idx=PAD_IDX
-        )
         condition_embeddings = nn.Embedding(
             len(catalog.condition_vocab), extended_cfg.trend_embed_dim, padding_idx=PAD_IDX
         )
+        history_embeddings = HistoryFeatureEmbedding(
+            catalog, extended_cfg.history_embed_dim
+        )
         dcm = DCMEncoder(
-            history_embeddings,
-            num_interests=self.num_interests,
+            history_embeddings, num_interests=self.num_interests,
             output_dim=self.output_dim,
+            num_iterations=extended_cfg.dcm_iterations,
+            summary_hidden_dim=extended_cfg.dcm_hidden_dim,
         )
         self.user_tower = ExtendedCR(
             dcm_encoder=dcm,
