@@ -1,0 +1,31 @@
+# Short training run for the extended CR model. Saves checkpoints locally.
+#
+#   python -m src.train --config configs/smoke_ecr.yaml --run smoke_ecr
+
+train:
+  # Item tower and DCM/trend-conditioned query tower.
+  model_type: extended_cr
+  model_config: configs/model.yaml
+  extended_model_config: configs/ecr_model.yaml
+  use_history: true
+  use_condition: true
+
+  # Use the same loss and optimiser settings as the full extended run.
+  tau: 0.05
+  batch_size: 256
+  lr: 0.001
+  weight_decay: 0.01
+  grad_clip: 1.0
+
+  # Stop early and validate on a smaller sample.
+  epochs: 1
+  max_steps: 100
+  log_every: 25
+  val_every_steps: 50
+  val_sample: 1000
+  val_k: 12
+
+  seed: 0
+  num_workers: 0
+  out_dir: checkpoints
+  upload_to_bucket: false

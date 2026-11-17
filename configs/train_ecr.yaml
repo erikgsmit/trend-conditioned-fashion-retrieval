@@ -37,4 +37,4 @@ train:
 
   # --- where the checkpoint goes -----------------------------------------
   out_dir: checkpoints
-  upload_to_bucket: true # turn off for a short check that should stay local
+  upload_to_bucket: false # turn off for a short check that should stay local

@@ -174,6 +174,7 @@ Each scores all 105,542 articles by the dot product between the query vector and
 | `user_only` | yes | no | One list per customer, the same for all of their test cases |
 | User-only + trend filter | yes | as a filter | `user_only`'s list, with articles carrying the requested trend first |
 | `cr_baseline` | yes | yes | One list per (customer, trend) |
+| `extended_cr` | yes | yes | One list per (customer, trend), scored over K query vectors |
 
 The reason why we do user-only + trend filter is because we want to distinguish between two possibilities.
 

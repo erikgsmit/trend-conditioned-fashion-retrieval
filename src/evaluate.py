@@ -14,8 +14,11 @@ Run from the repo root:
     python -m src.evaluate --split test
     python -m src.evaluate --split val --methods popularity oracle --limit 2000
     python -m src.evaluate --split test --methods cr_baseline user_only trend_only user_only_trend_filter
+    python -m src.evaluate --split test --methods extended_cr
+    python -m src.evaluate --split test --methods extended_cr --checkpoint checkpoints/extended_cr_gpu.pt --output-dir evaluation_results
 
-Results are saved to gs://<bucket>/results/<method>/<split>/.
+Results are saved to gs://<bucket>/results/<method>/<split>/ by default.
+Use --checkpoint and --output-dir to evaluate a local model and save its CSVs locally.
 """
 
 from __future__ import annotations
@@ -23,6 +26,7 @@ from __future__ import annotations
 import argparse
 import io
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Optional
 
 import numpy as np
@@ -40,7 +44,10 @@ from src.data import (
 )
 from src.gcp import GCPConfig
 from src.metrics import bootstrap_ci, ndcg_at_k, recall_at_k, trend_adherence
-from src.model import CRModel
+from src.retrieval.scoring import (
+    DEFAULT_CATALOG_CHUNK_SIZE,
+    score_items,
+)
 from src.train import RetrievalModel, encode_catalog, load_checkpoint, pick_device
 
 RECALL_KS = (12, 100, 1000)
@@ -327,37 +334,49 @@ def rank_random(cases: TestCases, n_articles: int, seed: int = 0) -> np.ndarray:
 
 
 def load_trained_model(
-    cfg: GCPConfig, catalog: Catalog, run: str, device: torch.device
+    cfg: GCPConfig | None,
+    catalog: Catalog,
+    run: str,
+    device: torch.device,
+    checkpoint_path: Path | None = None,
 ) -> RetrievalModel:
     """
-    Rebuild a trained model from its checkpoint in gs://<bucket>/models/<run>/,
-    using the training config and architecture saved inside it.
+    Rebuild a trained model from a local checkpoint or gs://<bucket>/models/<run>/.
 
     Arguments:
-        cfg: The GCP config.
+        cfg: The GCP config, used when loading from the bucket.
         catalog: The catalog the model was trained with, from load_cached.
         run: The run name, e.g. "cr_baseline".
         device: Device to put the model on.
+        checkpoint_path: Optional local checkpoint path.
     Returns:
         The model with its trained weights, in evaluation mode.
     """
+    if checkpoint_path is not None:
+        return load_checkpoint(checkpoint_path, catalog, device)
+
+    if cfg is None:
+        raise ValueError("GCP config is required when no local checkpoint is provided")
+
     with cfg.open(cfg.uri("models", run, "model.pt"), "rb") as f:
         return load_checkpoint(io.BytesIO(f.read()), catalog, device)
 
 
 @torch.no_grad()
 def rank_model(
-    model: CRModel,
+    model: RetrievalModel,
     cases: TestCases,
     sequences: Sequences,
     n_catalog: int,
     device: torch.device,
     trend_first: Optional[np.ndarray] = None,
     batch_size: int = 256,
+    catalog_chunk_size: int = DEFAULT_CATALOG_CHUNK_SIZE,
 ) -> tuple[np.ndarray, np.ndarray]:
     """
     Ranks and top lists for a trained model: every test case's query is scored
-    against all articles, and the articles are ranked by score.
+    against all articles, and the articles are ranked by score. For multiple
+    query vectors, each article uses its maximum dot product across heads.
 
     Articles with identical features get identical vectors and therefore tied
     scores. A correct answer tied with others gets the expected rank under a
@@ -373,18 +392,24 @@ def rank_model(
             carrying the requested trend to the front, keeping their order, for
             the user-only + trend filter baseline. None ranks by score only.
         batch_size: Test cases scored at once. Lower it if the GPU runs out of memory.
+        catalog_chunk_size: Retained for call compatibility. Both models score
+            the full catalog, so this argument does not control scoring memory.
     Returns:
         (ranks, top):
             ranks: (A,) 0-based rank of every correct answer.
-            top: (C, max(ADHERENCE_KS)) the first catalog rows of each case's ranking.
+            top: (C, min(N, max(ADHERENCE_KS))) the first catalog rows of each
+                case's ranking. Both models use torch.topk's tie behavior.
     """
+    if batch_size < 1 or catalog_chunk_size < 1:
+        raise ValueError("batch_size and catalog_chunk_size must be positive")
     items = encode_catalog(model, n_catalog, device)  # row j = catalog row j + 1
     on_trend = None
     if trend_first is not None:
         on_trend = torch.from_numpy(trend_first[1:]).to(device)  # (N, n_conditions)
 
     ranks = np.empty(len(cases.answers), dtype=np.float64)
-    top = np.empty((len(cases), max(ADHERENCE_KS)), dtype=np.int64)
+    top_k = min(len(items), max(ADHERENCE_KS))
+    top = np.empty((len(cases), top_k), dtype=np.int64)
     case_of_answer = np.repeat(np.arange(len(cases)), cases.n_answers())
 
     for start in range(0, len(cases), batch_size):
@@ -400,28 +425,21 @@ def rank_model(
             device
         )
 
-        scores = model.encode_queries(history, history_len, condition) @ items.T
-        if on_trend is not None:
-            # Dot products of unit vectors lie in [-1, 1], so +10 puts every
-            # article carrying the trend ahead of every article without it.
-            scores = scores + 10.0 * on_trend[:, condition].T.float()
-
+        queries = model.encode_queries(history, history_len, condition)
         a0, a1 = cases.answer_start[start], cases.answer_start[end]
         answer_case = torch.from_numpy(case_of_answer[a0:a1] - start).to(device)
         answer_col = torch.from_numpy(cases.answers[a0:a1].astype(np.int64) - 1).to(
             device
         )
+        scores = score_items(queries, items)
+        if on_trend is not None:
+            scores = scores + 10.0 * on_trend[:, condition].T.float()
         answer_scores = scores[answer_case, answer_col].unsqueeze(1)
-        # Identical articles can differ in the last decimals depending on the
-        # batch, so scores within TIE_TOLERANCE count as tied.
         diff = scores[answer_case] - answer_scores
         higher = (diff > TIE_TOLERANCE).sum(dim=1)
-        tied = (diff.abs() <= TIE_TOLERANCE).sum(dim=1) - 1  # minus itself
+        tied = (diff.abs() <= TIE_TOLERANCE).sum(dim=1) - 1
         ranks[a0:a1] = (higher.double() + tied.double() / 2).cpu().numpy()
-
-        top[start:end] = (
-            (scores.topk(max(ADHERENCE_KS), dim=1).indices + 1).cpu().numpy()
-        )
+        top[start:end] = (scores.topk(top_k, dim=1).indices + 1).cpu().numpy()
 
     return ranks, top
 
@@ -497,37 +515,48 @@ def summarize(
 
 
 def save_results(
-    cfg: GCPConfig,
+    cfg: GCPConfig | None,
     method: str,
     split: str,
     overall: pd.DataFrame,
     per_trend: pd.DataFrame,
     per_case: pd.DataFrame,
+    output_dir: Path | None = None,
 ) -> str:
     """
-    Save a method's results to gs://<bucket>/results/<method>/<split>/.
+    Save a method's results locally or to gs://<bucket>/results/<method>/<split>/.
     per_case.csv keeps every test case's scores, so two methods can later be
     compared with bootstrap_ci on the difference of their per-case scores.
 
     Returns:
-        The gs:// folder the results were saved to.
+        The local directory or gs:// folder the results were saved to.
     """
-    for name, df in [
+    results = [
         ("summary", overall),
         ("per_trend", per_trend),
         ("per_case", per_case),
-    ]:
+    ]
+    if output_dir is not None:
+        destination = output_dir / method / split
+        destination.mkdir(parents=True, exist_ok=True)
+        for name, df in results:
+            df.to_csv(destination / f"{name}.csv", index=False)
+        return str(destination)
+
+    if cfg is None:
+        raise ValueError("GCP config is required when no local output directory is provided")
+
+    for name, df in results:
         with cfg.open(cfg.uri("results", method, split, f"{name}.csv"), "w") as f:
             df.to_csv(f, index=False)
     return cfg.uri("results", method, split)
 
 
-# Two baselines and two self-checks that don't require a trained model, plus the
-# four trained models that are in the bucket. The user_only_trend_filter model, which is the user_only model with a trend filter applied,
-# is not in the bucket.
+# Baselines and self-checks need no checkpoint. Trained methods load the run
+# with the same name; user_only_trend_filter reuses the user_only checkpoint.
 BASELINES = ("popularity", "trend_popularity")
 SELF_CHECKS = ("oracle", "random")
-TRAINED = ("cr_baseline", "user_only", "trend_only", "user_only_trend_filter")
+TRAINED = ("cr_baseline", "user_only", "trend_only", "user_only_trend_filter", "extended_cr")
 
 
 def main():
@@ -540,7 +569,7 @@ def main():
         default=list(BASELINES),
         choices=list(BASELINES + SELF_CHECKS + TRAINED),
         help="oracle and random are self-checks of the evaluation itself; "
-        "cr_baseline, user_only and trend_only load models/<name>/ from the bucket; "
+        "trained methods load models/<name>/ from the bucket unless --checkpoint is supplied; "
         "user_only_trend_filter uses the user_only model",
     )
     # Limit the number of test cases for a quick run, e.g. to check that the code runs.
@@ -551,10 +580,34 @@ def main():
         help="evaluate a random sample of this many test cases (for quick runs)",
     )
     parser.add_argument("--bootstrap", type=int, default=1000, help="bootstrap samples")
+    parser.add_argument("--batch-size", type=int, default=256, help="model query batch size")
+    parser.add_argument(
+        "--catalog-chunk-size", type=int, default=DEFAULT_CATALOG_CHUNK_SIZE,
+        help="compatibility option; models score the full catalog",
+    )
+    parser.add_argument(
+        "--checkpoint",
+        type=Path,
+        default=None,
+        help="local checkpoint to use for a single trained method instead of loading it from GCP",
+    )
+    parser.add_argument(
+        "--output-dir",
+        type=Path,
+        default=None,
+        help="save result CSVs under this local directory instead of uploading them to GCP",
+    )
     parser.add_argument(
         "--no-save", action="store_true", help="print only, save nothing"
     )
     args = parser.parse_args()
+    if args.batch_size < 1 or args.catalog_chunk_size < 1:
+        parser.error("--batch-size and --catalog-chunk-size must be positive")
+    if args.checkpoint is not None:
+        if len(args.methods) != 1 or args.methods[0] not in TRAINED:
+            parser.error("--checkpoint requires exactly one trained method")
+        if not args.checkpoint.is_file():
+            parser.error(f"checkpoint file does not exist: {args.checkpoint}")
 
     # Load the cached data and build the test cases.
     cfg = GCPConfig.from_yaml()
@@ -581,10 +634,13 @@ def main():
             )
         elif method in TRAINED:
             run = "user_only" if method == "user_only_trend_filter" else method
-            model = load_trained_model(cfg, catalog, run, device)
+            model = load_trained_model(
+                cfg, catalog, run, device, checkpoint_path=args.checkpoint
+            )
             trend_first = carries if method == "user_only_trend_filter" else None
             ranks, top = rank_model(
-                model, cases, sequences, len(catalog.article_ids), device, trend_first
+                model, cases, sequences, len(catalog.article_ids), device, trend_first,
+                batch_size=args.batch_size, catalog_chunk_size=args.catalog_chunk_size,
             )
         elif method == "oracle":
             ranks = rank_oracle(cases)
@@ -605,9 +661,16 @@ def main():
                 "expected recall:", {f"@{k}": round(v, 4) for k, v in expected.items()}
             )
         elif not args.no_save:
-            print(
-                f"saved to {save_results(cfg, method, args.split, overall, per_trend, per_case)}"
+            destination = save_results(
+                cfg,
+                method,
+                args.split,
+                overall,
+                per_trend,
+                per_case,
+                args.output_dir,
             )
+            print(f"saved to {destination}")
 
 
 if __name__ == "__main__":
